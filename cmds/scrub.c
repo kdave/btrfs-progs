@@ -800,8 +800,16 @@ static int scrub_writev(int fd, char *buf, int max, const char *fmt, ...)
 static struct scrub_progress *scrub_resumed_stats(struct scrub_progress *data,
 						  struct scrub_progress *dest)
 {
-	if (!data->resumed || data->skip)
+	if (!data->resumed)
 		return data;
+
+	/* Not scrubbed this time, keep the record of the last scrub. */
+	if (data->skip) {
+		dest->scrub_args.progress = data->resumed->p;
+		dest->stats = data->resumed->stats;
+		dest->scrub_args.devid = data->scrub_args.devid;
+		return dest;
+	}
 
 	_SCRUB_SUM(dest, data, data_extents_scrubbed);
 	_SCRUB_SUM(dest, data, tree_extents_scrubbed);
