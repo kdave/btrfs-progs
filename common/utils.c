@@ -876,11 +876,8 @@ u32 rand_u32(void)
 unsigned int rand_range(unsigned int upper)
 {
 	__init_seed();
-	/*
-	 * Use the full 48bits to mod, which would be more uniformly
-	 * distributed
-	 */
-	return (unsigned int)(jrand48(rand_seed) % upper);
+	/* Use the unsigned value of jrand48(). */
+	return ((unsigned int)(jrand48(rand_seed))) % upper;
 }
 
 int rand_int(void)
