@@ -671,12 +671,12 @@ impl DiskBalanceArgs {
 
 /// The item type of a key. A newtype rather than an enum so that unknown
 /// values are preserved.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct KeyType(pub u8);
 
 /// CPU-side key (`btrfs_key`). Fields are in tree order, so the derived `Ord`
 /// is the key comparison.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Key {
     pub objectid: u64,
     pub r#type: KeyType,

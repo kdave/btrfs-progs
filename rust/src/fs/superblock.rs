@@ -189,8 +189,10 @@ pub(crate) mod tests {
         sb.total_bytes = (SZ_64M as u64).into();
         sb.bytes_used = (SZ_1M as u64).into();
         sb.num_devices = 1.into();
-        sb.sys_chunk_array_size =
-            ((size_of::<crate::disk::DiskKey>() + size_of::<crate::disk::Chunk>()) as u32).into();
+        sb.sys_chunk_array_size = ((size_of::<crate::disk::DiskKey>()
+            + size_of::<crate::disk::Chunk>()
+            + size_of::<crate::disk::Stripe>()) as u32)
+            .into();
         update_csum(&mut sb);
         sb
     }

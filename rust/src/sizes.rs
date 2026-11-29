@@ -11,6 +11,7 @@ pub const SZ_64K: usize = 64 * 1024;
 pub const SZ_1M: usize = 1024 * 1024;
 pub const SZ_2M: usize = 2 * 1024 * 1024;
 pub const SZ_4M: usize = 4 * 1024 * 1024;
+pub const SZ_8M: usize = 8 * 1024 * 1024;
 pub const SZ_64M: usize = 64 * 1024 * 1024;
 pub const SZ_1G: usize = 1024 * 1024 * 1024;
 
