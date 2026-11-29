@@ -1,0 +1,10 @@
+[package]
+name = "btrfs-rs"
+description = "Experimental Rust implementation of btrfs-progs"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+zerocopy = { version = "0.8", features = ["derive"] }
