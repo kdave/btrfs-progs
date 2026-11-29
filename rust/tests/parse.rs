@@ -1,4 +1,4 @@
-use btrfs_rs::disk::consts::{magic, objectid};
+use btrfs_rs::disk::consts::{magic, objectid, super_offset, SUPER_INFO_OFFSET};
 use btrfs_rs::disk::{
     DiskBalanceArgs, DiskKey, Header, Key, KeyType, RootItem, SuperBlock, LEGACY_ROOT_ITEM_SIZE,
 };
@@ -79,4 +79,11 @@ fn balance_args_union_views() {
 
     let bytes = args.as_bytes();
     assert_eq!(&bytes[8..16], &[5, 0, 0, 0, 9, 0, 0, 0]);
+}
+
+#[test]
+fn superblock_copy_offsets() {
+    assert_eq!(super_offset(0), SUPER_INFO_OFFSET);
+    assert_eq!(super_offset(1), SZ_64M as u64);
+    assert_eq!(super_offset(2), SZ_256G);
 }

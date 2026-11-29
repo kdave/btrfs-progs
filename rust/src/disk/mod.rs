@@ -6,6 +6,8 @@
 //! has a compile-time size check. There is no I/O and no parsing logic here;
 //! read them with `zerocopy`, e.g. `SuperBlock::ref_from_bytes(buf)`.
 //!
+//! [`csum`] computes the checksums.
+//!
 //! Flexible array members (`btrfs_leaf`, `btrfs_node`, `btrfs_stripe_extent`)
 //! have no struct: a leaf is a [`Header`] followed by [`Item`]s, a node a header
 //! followed by [`KeyPtr`]s, and a stripe extent is a sequence of
@@ -15,6 +17,7 @@
 
 pub mod btrfs_tree;
 pub mod consts;
+pub mod csum;
 
 pub use btrfs_tree::*;
 pub use zerocopy::little_endian::{U16 as Le16, U32 as Le32, U64 as Le64};

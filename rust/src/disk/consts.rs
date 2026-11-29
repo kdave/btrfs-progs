@@ -524,3 +524,12 @@ pub const SUPER_INFO_SIZE: usize = SZ_4K;
 pub const SUPER_MIRROR_MAX: usize = 3;
 /// Mirror spacing shift (`BTRFS_SUPER_MIRROR_SHIFT`, `disk-io.h`).
 pub const SUPER_MIRROR_SHIFT: u32 = 12;
+
+/// Offset of superblock copy `mirror` (`btrfs_sb_offset()`).
+pub const fn super_offset(mirror: usize) -> u64 {
+    if mirror == 0 {
+        SUPER_INFO_OFFSET
+    } else {
+        (SZ_16K as u64) << (SUPER_MIRROR_SHIFT * mirror as u32)
+    }
+}

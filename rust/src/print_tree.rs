@@ -1,0 +1,632 @@
+//! Text output of on-disk structures that several commands print, see
+//! `kernel-shared/print-tree.c`.
+
+use std::io::{self, Write};
+
+use btrfs_rs::disk::consts::{
+    block_group, compat_ro, header_flag, incompat, limits, magic, objectid, super_flag,
+};
+use btrfs_rs::disk::{csum, Chunk, DiskKey, KeyType, RootBackup, Stripe, SuperBlock};
+use zerocopy::{FromBytes, IntoBytes};
+
+use crate::messages::error_flushing;
+use crate::util::uuid_unparse;
+
+fn qgroup_subvolid(qgroupid: u64) -> u64 {
+    qgroupid & ((1 << btrfs_rs::disk::consts::qgroup::LEVEL_SHIFT) - 1)
+}
+
+fn key_type_name(key_type: KeyType) -> Option<&'static str> {
+    Some(match key_type {
+        KeyType::INODE_ITEM => "INODE_ITEM",
+        KeyType::INODE_REF => "INODE_REF",
+        KeyType::INODE_EXTREF => "INODE_EXTREF",
+        KeyType::DIR_ITEM => "DIR_ITEM",
+        KeyType::DIR_INDEX => "DIR_INDEX",
+        KeyType::DIR_LOG_ITEM => "DIR_LOG_ITEM",
+        KeyType::DIR_LOG_INDEX => "DIR_LOG_INDEX",
+        KeyType::XATTR_ITEM => "XATTR_ITEM",
+        KeyType::FSCRYPT_INODE_CTX => "FSCRYPT_INODE_CTX",
+        KeyType::FSCRYPT_CTX => "FSCRYPT_CTX",
+        KeyType::VERITY_DESC_ITEM => "VERITY_DESC_ITEM",
+        KeyType::VERITY_MERKLE_ITEM => "VERITY_MERKLE_ITEM",
+        KeyType::ORPHAN_ITEM => "ORPHAN_ITEM",
+        KeyType::ROOT_ITEM => "ROOT_ITEM",
+        KeyType::ROOT_REF => "ROOT_REF",
+        KeyType::ROOT_BACKREF => "ROOT_BACKREF",
+        KeyType::EXTENT_ITEM => "EXTENT_ITEM",
+        KeyType::METADATA_ITEM => "METADATA_ITEM",
+        KeyType::TREE_BLOCK_REF => "TREE_BLOCK_REF",
+        KeyType::SHARED_BLOCK_REF => "SHARED_BLOCK_REF",
+        KeyType::EXTENT_DATA_REF => "EXTENT_DATA_REF",
+        KeyType::SHARED_DATA_REF => "SHARED_DATA_REF",
+        KeyType::EXTENT_REF_V0 => "EXTENT_REF_V0",
+        KeyType::EXTENT_OWNER_REF => "EXTENT_OWNER_REF",
+        KeyType::CSUM_ITEM => "CSUM_ITEM",
+        KeyType::EXTENT_CSUM => "EXTENT_CSUM",
+        KeyType::EXTENT_DATA => "EXTENT_DATA",
+        KeyType::BLOCK_GROUP_ITEM => "BLOCK_GROUP_ITEM",
+        KeyType::FREE_SPACE_INFO => "FREE_SPACE_INFO",
+        KeyType::FREE_SPACE_EXTENT => "FREE_SPACE_EXTENT",
+        KeyType::FREE_SPACE_BITMAP => "FREE_SPACE_BITMAP",
+        KeyType::CHUNK_ITEM => "CHUNK_ITEM",
+        KeyType::DEV_ITEM => "DEV_ITEM",
+        KeyType::DEV_EXTENT => "DEV_EXTENT",
+        KeyType::TEMPORARY_ITEM => "TEMPORARY_ITEM",
+        KeyType::DEV_REPLACE => "DEV_REPLACE",
+        KeyType::STRING_ITEM => "STRING_ITEM",
+        KeyType::QGROUP_STATUS => "QGROUP_STATUS",
+        KeyType::QGROUP_RELATION => "QGROUP_RELATION",
+        KeyType::QGROUP_INFO => "QGROUP_INFO",
+        KeyType::QGROUP_LIMIT => "QGROUP_LIMIT",
+        KeyType::PERSISTENT_ITEM => "PERSISTENT_ITEM",
+        KeyType::UUID_KEY_SUBVOL => "UUID_KEY_SUBVOL",
+        KeyType::UUID_KEY_RECEIVED_SUBVOL => "UUID_KEY_RECEIVED_SUBVOL",
+        KeyType::RAID_STRIPE => "RAID_STRIPE",
+        KeyType::IDENTITY_REMAP => "IDENTITY_REMAP",
+        KeyType::REMAP => "REMAP",
+        KeyType::REMAP_BACKREF => "REMAP_BACKREF",
+        _ => return None,
+    })
+}
+
+fn key_type_string(objectid: u64, key_type: KeyType) -> String {
+    if key_type.0 == 0 && objectid == btrfs_rs::disk::consts::objectid::FREE_SPACE {
+        return "UNTYPED".to_string();
+    }
+    match key_type_name(key_type) {
+        Some(name) => name.to_string(),
+        None => format!("UNKNOWN.{}", key_type.0),
+    }
+}
+
+fn objectid_string(id: u64, key_type: KeyType) -> String {
+    match key_type {
+        KeyType::PERSISTENT_ITEM => {
+            return if id == objectid::DEV_STATS {
+                "DEV_STATS".to_string()
+            } else {
+                id.to_string()
+            };
+        }
+        KeyType::DEV_EXTENT => return id.to_string(),
+        KeyType::QGROUP_RELATION => {
+            return format!(
+                "{}/{}",
+                btrfs_rs::disk::qgroup_level(id),
+                qgroup_subvolid(id)
+            );
+        }
+        KeyType::UUID_KEY_SUBVOL | KeyType::UUID_KEY_RECEIVED_SUBVOL => {
+            return format!("0x{id:016x}");
+        }
+        _ => {}
+    }
+
+    let name = match id {
+        // Same value as DEV_ITEMS, told apart by the key type
+        objectid::ROOT_TREE if key_type == KeyType::DEV_ITEM => "DEV_ITEMS",
+        objectid::ROOT_TREE => "ROOT_TREE",
+        objectid::EXTENT_TREE => "EXTENT_TREE",
+        objectid::CHUNK_TREE => "CHUNK_TREE",
+        objectid::DEV_TREE => "DEV_TREE",
+        objectid::FS_TREE => "FS_TREE",
+        objectid::ROOT_TREE_DIR => "ROOT_TREE_DIR",
+        objectid::CSUM_TREE => "CSUM_TREE",
+        objectid::BALANCE => "BALANCE",
+        objectid::ORPHAN => "ORPHAN",
+        objectid::TREE_LOG => "TREE_LOG",
+        objectid::TREE_LOG_FIXUP => "LOG_FIXUP",
+        objectid::TREE_RELOC => "TREE_RELOC",
+        objectid::DATA_RELOC_TREE => "DATA_RELOC_TREE",
+        objectid::EXTENT_CSUM => "EXTENT_CSUM",
+        objectid::FREE_SPACE => "FREE_SPACE",
+        objectid::FREE_INO => "FREE_INO",
+        objectid::QUOTA_TREE => "QUOTA_TREE",
+        objectid::UUID_TREE => "UUID_TREE",
+        objectid::FREE_SPACE_TREE => "FREE_SPACE_TREE",
+        objectid::MULTIPLE => "MULTIPLE",
+        objectid::BLOCK_GROUP_TREE => "BLOCK_GROUP_TREE",
+        objectid::CSUM_CHANGE => "CSUM_CHANGE",
+        objectid::RAID_STRIPE_TREE => "RAID_STRIPE_TREE",
+        objectid::REMAP_TREE => "REMAP_TREE",
+        u64::MAX => "-1",
+        objectid::FIRST_CHUNK_TREE if key_type == KeyType::CHUNK_ITEM => "FIRST_CHUNK_TREE",
+        _ => return id.to_string(),
+    };
+    name.to_string()
+}
+
+/// `btrfs_print_key()`
+pub fn print_key(out: &mut impl Write, key: &DiskKey) -> io::Result<()> {
+    let id = key.objectid.get();
+    let key_type = KeyType(key.r#type);
+    let offset = key.offset.get();
+
+    write!(
+        out,
+        "key ({} {}",
+        objectid_string(id, key_type),
+        key_type_string(id, key_type)
+    )?;
+    match key_type {
+        KeyType::QGROUP_RELATION | KeyType::QGROUP_INFO | KeyType::QGROUP_LIMIT => write!(
+            out,
+            " {}/{})",
+            btrfs_rs::disk::qgroup_level(offset),
+            qgroup_subvolid(offset)
+        ),
+        KeyType::UUID_KEY_SUBVOL | KeyType::UUID_KEY_RECEIVED_SUBVOL => {
+            write!(out, " 0x{offset:016x})")
+        }
+        // The offset is the tree id, which can be negative for a reloc tree
+        KeyType::ROOT_ITEM if id == objectid::TREE_RELOC => {
+            write!(out, " {})", objectid_string(offset, key_type))
+        }
+        KeyType::ROOT_ITEM => write!(out, " {offset})"),
+        _ if offset == u64::MAX => write!(out, " -1)"),
+        _ => write!(out, " {offset})"),
+    }
+}
+
+/// The `bg_flags_to_str()` of print-tree.c, including how it joins the names.
+fn bg_flags_to_str(flags: u64) -> String {
+    let mut ret = String::new();
+    let mut empty = true;
+
+    if flags & block_group::DATA != 0 {
+        empty = false;
+        ret.push_str("DATA");
+    }
+    for (bit, name) in [
+        (block_group::METADATA, "METADATA"),
+        (block_group::SYSTEM, "SYSTEM"),
+        (block_group::METADATA_REMAP, "METADATA_REMAP"),
+    ] {
+        if flags & bit != 0 {
+            if !empty {
+                ret.push('|');
+            }
+            ret.push_str(name);
+        }
+    }
+
+    // Name of the profile, like `btrfs_bg_type_to_raid_name()`
+    let profile = if flags & block_group::RAID10 != 0 {
+        "RAID10"
+    } else if flags & block_group::RAID1 != 0 {
+        "RAID1"
+    } else if flags & block_group::RAID1C3 != 0 {
+        "RAID1C3"
+    } else if flags & block_group::RAID1C4 != 0 {
+        "RAID1C4"
+    } else if flags & block_group::DUP != 0 {
+        "DUP"
+    } else if flags & block_group::RAID0 != 0 {
+        "RAID0"
+    } else if flags & block_group::RAID5 != 0 {
+        "RAID5"
+    } else if flags & block_group::RAID6 != 0 {
+        "RAID6"
+    } else {
+        "single"
+    };
+    if !profile.starts_with("SINGLE") {
+        ret.push('|');
+        ret.push_str(profile);
+    }
+    ret
+}
+
+/// `btrfs_chunk_item_size()`
+pub fn chunk_item_size(num_stripes: usize) -> usize {
+    size_of::<Chunk>() + size_of::<Stripe>() * num_stripes
+}
+
+/// The chunk and its stripes, if the whole item is in `data`.
+fn parse_chunk_item(data: &[u8]) -> Option<(&Chunk, &[Stripe])> {
+    let (chunk, rest) = Chunk::ref_from_prefix(data).ok()?;
+    let num_stripes = usize::from(chunk.num_stripes.get());
+    if num_stripes == 0 {
+        return None;
+    }
+    let (stripes, _) = <[Stripe]>::ref_from_prefix_with_elems(rest, num_stripes).ok()?;
+    Some((chunk, stripes))
+}
+
+fn print_stripe(out: &mut impl Write, index: usize, stripe: &Stripe) -> io::Result<()> {
+    writeln!(
+        out,
+        "\t\t\tstripe {index} devid {} offset {}",
+        stripe.devid.get(),
+        stripe.offset.get()
+    )?;
+    writeln!(out, "\t\t\tdev_uuid {}", uuid_unparse(&stripe.dev_uuid))
+}
+
+/// `print_chunk_item()`, `data` is the item payload.
+pub fn print_chunk_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Some((chunk, stripes)) = parse_chunk_item(data) else {
+        return writeln!(out, "\t\tchunk item invalid");
+    };
+
+    writeln!(
+        out,
+        "\t\tlength {} owner {} stripe_len {} type {}",
+        chunk.length.get(),
+        chunk.owner.get(),
+        chunk.stripe_len.get(),
+        bg_flags_to_str(chunk.r#type.get())
+    )?;
+    writeln!(
+        out,
+        "\t\tio_align {} io_width {} sector_size {}",
+        chunk.io_align.get(),
+        chunk.io_width.get(),
+        chunk.sector_size.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tnum_stripes {} sub_stripes {}",
+        chunk.num_stripes.get(),
+        chunk.sub_stripes.get()
+    )?;
+    for (i, stripe) in stripes.iter().enumerate() {
+        print_stripe(out, i, stripe)?;
+    }
+    Ok(())
+}
+
+const SUPER_FLAGS: &[(u64, &str)] = &[
+    (header_flag::WRITTEN, "WRITTEN"),
+    (header_flag::RELOC, "RELOC"),
+    (super_flag::CHANGING_FSID, "CHANGING_FSID"),
+    (super_flag::CHANGING_FSID_V2, "CHANGING_FSID_V2"),
+    (super_flag::SEEDING, "SEEDING"),
+    (super_flag::METADUMP, "METADUMP"),
+    (super_flag::METADUMP_V2, "METADUMP_V2"),
+    (super_flag::CHANGING_BG_TREE, "CHANGING_BG_TREE"),
+    (super_flag::CHANGING_DATA_CSUM, "CHANGING_DATA_CSUM"),
+    (super_flag::CHANGING_META_CSUM, "CHANGING_META_CSUM"),
+];
+
+const COMPAT_RO_FLAGS: &[(u64, &str)] = &[
+    (compat_ro::FREE_SPACE_TREE, "FREE_SPACE_TREE"),
+    (compat_ro::FREE_SPACE_TREE_VALID, "FREE_SPACE_TREE_VALID"),
+    (compat_ro::VERITY, "VERITY"),
+    (compat_ro::BLOCK_GROUP_TREE, "BLOCK_GROUP_TREE"),
+];
+
+const INCOMPAT_FLAGS: &[(u64, &str)] = &[
+    (incompat::MIXED_BACKREF, "MIXED_BACKREF"),
+    (incompat::DEFAULT_SUBVOL, "DEFAULT_SUBVOL"),
+    (incompat::MIXED_GROUPS, "MIXED_GROUPS"),
+    (incompat::COMPRESS_LZO, "COMPRESS_LZO"),
+    (incompat::COMPRESS_ZSTD, "COMPRESS_ZSTD"),
+    (incompat::BIG_METADATA, "BIG_METADATA"),
+    (incompat::EXTENDED_IREF, "EXTENDED_IREF"),
+    (incompat::RAID56, "RAID56"),
+    (incompat::SKINNY_METADATA, "SKINNY_METADATA"),
+    (incompat::NO_HOLES, "NO_HOLES"),
+    (incompat::METADATA_UUID, "METADATA_UUID"),
+    (incompat::RAID1C34, "RAID1C34"),
+    (incompat::ZONED, "ZONED"),
+    (incompat::EXTENT_TREE_V2, "EXTENT_TREE_V2"),
+    (incompat::RAID_STRIPE_TREE, "RAID_STRIPE_TREE"),
+    (incompat::SIMPLE_QUOTA, "SIMPLE_QUOTA"),
+    (incompat::REMAP_TREE, "REMAP_TREE"),
+];
+
+fn print_readable_flag(out: &mut impl Write, flag: u64, names: &[(u64, &str)]) -> io::Result<()> {
+    if flag == 0 {
+        return Ok(());
+    }
+    let mut supported = 0;
+    for (bit, _) in names {
+        supported |= bit;
+    }
+
+    write!(out, "\t\t\t( ")?;
+    let mut first = true;
+    for (bit, name) in names {
+        if flag & bit != 0 {
+            if !first {
+                write!(out, "|\n\t\t\t  ")?;
+            }
+            write!(out, "{name} ")?;
+            first = false;
+        }
+    }
+    let unknown = flag & !supported;
+    if unknown != 0 {
+        if !first {
+            write!(out, "|\n\t\t\t  ")?;
+        }
+        write!(out, "unknown flag: 0x{unknown:x} ")?;
+    }
+    writeln!(out, ")")
+}
+
+fn sys_array_too_short(out: &mut impl Write, len: usize, offset: usize) {
+    error_flushing(
+        out,
+        format!("sys_array too short to read {len} bytes at offset {offset}"),
+    );
+}
+
+fn print_sys_chunk_array(out: &mut impl Write, sb: &SuperBlock) -> io::Result<()> {
+    let array_size = sb.sys_chunk_array_size.get() as usize;
+    if array_size > limits::SYSTEM_CHUNK_ARRAY_SIZE {
+        error_flushing(
+            out,
+            format!(
+                "sys_array_size {array_size} shouldn't exceed {} bytes",
+                limits::SYSTEM_CHUNK_ARRAY_SIZE
+            ),
+        );
+        return Ok(());
+    }
+    let array = &sb.sys_chunk_array[..array_size];
+
+    let mut cur_offset = 0;
+    let mut item = 0;
+    while cur_offset < array_size {
+        let Ok((key, _)) = DiskKey::ref_from_prefix(&array[cur_offset..]) else {
+            sys_array_too_short(out, size_of::<DiskKey>(), cur_offset);
+            return Ok(());
+        };
+        cur_offset += size_of::<DiskKey>();
+
+        write!(out, "\titem {item} ")?;
+        print_key(out, key)?;
+        writeln!(out)?;
+
+        if KeyType(key.r#type) != KeyType::CHUNK_ITEM {
+            error_flushing(
+                out,
+                format!(
+                    "unexpected item type {} in sys_array at offset {cur_offset}",
+                    key.r#type
+                ),
+            );
+            break;
+        }
+
+        // At least one chunk with one stripe must be present
+        let Ok((chunk, _)) = Chunk::ref_from_prefix(&array[cur_offset..]) else {
+            sys_array_too_short(out, chunk_item_size(1), cur_offset);
+            return Ok(());
+        };
+        let num_stripes = chunk.num_stripes.get() as usize;
+        if num_stripes == 0 {
+            error_flushing(
+                out,
+                format!(
+                    "invalid number of stripes {num_stripes} in sys_array at offset {cur_offset}"
+                ),
+            );
+            break;
+        }
+        let len = chunk_item_size(num_stripes);
+        if cur_offset + len > array_size {
+            sys_array_too_short(out, len, cur_offset);
+            return Ok(());
+        }
+        print_chunk_item(out, &array[cur_offset..cur_offset + len])?;
+        cur_offset += len;
+        item += 1;
+    }
+    Ok(())
+}
+
+fn print_root_backup(
+    out: &mut impl Write,
+    backup: &RootBackup,
+    extent_tree_v2: bool,
+) -> io::Result<()> {
+    let extent_tree_str = if extent_tree_v2 {
+        "backup_block_group_root"
+    } else {
+        "backup_extent_root"
+    };
+
+    writeln!(
+        out,
+        "\t\tbackup_tree_root:\t{}\tgen: {}\tlevel: {}",
+        backup.tree_root.get(),
+        backup.tree_root_gen.get(),
+        backup.tree_root_level
+    )?;
+    writeln!(
+        out,
+        "\t\tbackup_chunk_root:\t{}\tgen: {}\tlevel: {}",
+        backup.chunk_root.get(),
+        backup.chunk_root_gen.get(),
+        backup.chunk_root_level
+    )?;
+    writeln!(
+        out,
+        "\t\t{extent_tree_str}:\t{}\tgen: {}\tlevel: {}",
+        backup.extent_root.get(),
+        backup.extent_root_gen.get(),
+        backup.extent_root_level
+    )?;
+    writeln!(
+        out,
+        "\t\tbackup_fs_root:\t\t{}\tgen: {}\tlevel: {}",
+        backup.fs_root.get(),
+        backup.fs_root_gen.get(),
+        backup.fs_root_level
+    )?;
+    writeln!(
+        out,
+        "\t\tbackup_dev_root:\t{}\tgen: {}\tlevel: {}",
+        backup.dev_root.get(),
+        backup.dev_root_gen.get(),
+        backup.dev_root_level
+    )?;
+    writeln!(
+        out,
+        "\t\tcsum_root:\t{}\tgen: {}\tlevel: {}",
+        backup.csum_root.get(),
+        backup.csum_root_gen.get(),
+        backup.csum_root_level
+    )?;
+    writeln!(out, "\t\tbackup_total_bytes:\t{}", backup.total_bytes.get())?;
+    writeln!(out, "\t\tbackup_bytes_used:\t{}", backup.bytes_used.get())?;
+    writeln!(out, "\t\tbackup_num_devices:\t{}", backup.num_devices.get())?;
+    writeln!(out)
+}
+
+fn print_backup_roots(out: &mut impl Write, sb: &SuperBlock) -> io::Result<()> {
+    let extent_tree_v2 = sb.incompat_flags.get() & incompat::EXTENT_TREE_V2 != 0;
+
+    for (i, backup) in sb.super_roots.iter().enumerate() {
+        let empty = backup.tree_root.get() == 0 && backup.tree_root_gen.get() == 0;
+        if !empty {
+            writeln!(out, "\tbackup {i}:")?;
+            print_root_backup(out, backup, extent_tree_v2)?;
+        }
+    }
+    Ok(())
+}
+
+/// Printable ASCII is shown as is, everything else as '.'
+fn printable(byte: u8) -> char {
+    if (0x20..0x7f).contains(&byte) {
+        byte as char
+    } else {
+        '.'
+    }
+}
+
+/// `btrfs_print_superblock()`
+pub fn print_superblock(out: &mut impl Write, sb: &SuperBlock, full: bool) -> io::Result<()> {
+    let metadata_uuid_present = sb.incompat_flags.get() & incompat::METADATA_UUID != 0;
+
+    let csum_type = sb.csum_type.get();
+    write!(out, "csum_type\t\t{csum_type} (")?;
+    let csum_size = match csum::info(csum_type) {
+        Some(info) => {
+            write!(out, "{}", info.name)?;
+            info.size
+        }
+        None => {
+            write!(out, "INVALID")?;
+            limits::CSUM_SIZE
+        }
+    };
+    writeln!(out, ")")?;
+    writeln!(out, "csum_size\t\t{csum_size}")?;
+
+    write!(out, "csum\t\t\t0x")?;
+    for byte in &sb.csum[..csum_size] {
+        write!(out, "{byte:02x}")?;
+    }
+    match csum::compute(csum_type, &sb.as_bytes()[limits::CSUM_SIZE..]) {
+        None => writeln!(out, " [UNKNOWN CSUM TYPE OR SIZE]")?,
+        Some(csum) if csum[..csum_size] == sb.csum[..csum_size] => writeln!(out, " [match]")?,
+        Some(_) => writeln!(out, " [DON'T MATCH]")?,
+    }
+
+    writeln!(out, "bytenr\t\t\t{}", sb.bytenr.get())?;
+    writeln!(out, "flags\t\t\t0x{:x}", sb.flags.get())?;
+    print_readable_flag(out, sb.flags.get(), SUPER_FLAGS)?;
+
+    write!(out, "magic\t\t\t")?;
+    for byte in sb.magic.as_bytes() {
+        write!(out, "{}", printable(*byte))?;
+    }
+    if sb.magic.get() == magic::BTRFS {
+        writeln!(out, " [match]")?;
+    } else {
+        writeln!(out, " [DON'T MATCH]")?;
+    }
+
+    writeln!(out, "fsid\t\t\t{}", uuid_unparse(&sb.fsid))?;
+    writeln!(out, "metadata_uuid\t\t{}", uuid_unparse(&sb.metadata_uuid))?;
+
+    write!(out, "label\t\t\t")?;
+    for &byte in &sb.label {
+        if byte == 0 {
+            break;
+        }
+        write!(out, "{}", printable(byte))?;
+    }
+    writeln!(out)?;
+
+    writeln!(out, "generation\t\t{}", sb.generation.get())?;
+    writeln!(out, "root\t\t\t{}", sb.root.get())?;
+    writeln!(out, "sys_array_size\t\t{}", sb.sys_chunk_array_size.get())?;
+    writeln!(
+        out,
+        "chunk_root_generation\t{}",
+        sb.chunk_root_generation.get()
+    )?;
+    writeln!(out, "root_level\t\t{}", sb.root_level)?;
+    writeln!(out, "chunk_root\t\t{}", sb.chunk_root.get())?;
+    writeln!(out, "chunk_root_level\t{}", sb.chunk_root_level)?;
+    writeln!(out, "log_root\t\t{}", sb.log_root.get())?;
+    writeln!(
+        out,
+        "log_root_transid (deprecated)\t{}",
+        sb.__unused_log_root_transid.get()
+    )?;
+    writeln!(out, "log_root_level\t\t{}", sb.log_root_level)?;
+    writeln!(out, "total_bytes\t\t{}", sb.total_bytes.get())?;
+    writeln!(out, "bytes_used\t\t{}", sb.bytes_used.get())?;
+    writeln!(out, "sectorsize\t\t{}", sb.sectorsize.get())?;
+    writeln!(out, "nodesize\t\t{}", sb.nodesize.get())?;
+    writeln!(out, "leafsize (deprecated)\t{}", sb.__unused_leafsize.get())?;
+    writeln!(out, "stripesize\t\t{}", sb.stripesize.get())?;
+    writeln!(out, "root_dir\t\t{}", sb.root_dir_objectid.get())?;
+    writeln!(out, "num_devices\t\t{}", sb.num_devices.get())?;
+    writeln!(out, "compat_flags\t\t0x{:x}", sb.compat_flags.get())?;
+    writeln!(out, "compat_ro_flags\t\t0x{:x}", sb.compat_ro_flags.get())?;
+    print_readable_flag(out, sb.compat_ro_flags.get(), COMPAT_RO_FLAGS)?;
+    writeln!(out, "incompat_flags\t\t0x{:x}", sb.incompat_flags.get())?;
+    print_readable_flag(out, sb.incompat_flags.get(), INCOMPAT_FLAGS)?;
+    writeln!(out, "cache_generation\t{}", sb.cache_generation.get())?;
+    writeln!(
+        out,
+        "uuid_tree_generation\t{}",
+        sb.uuid_tree_generation.get()
+    )?;
+
+    let dev_item = &sb.dev_item;
+    writeln!(out, "dev_item.uuid\t\t{}", uuid_unparse(&dev_item.uuid))?;
+    let expected_fsid = if metadata_uuid_present {
+        &sb.metadata_uuid
+    } else {
+        &sb.fsid
+    };
+    writeln!(
+        out,
+        "dev_item.fsid\t\t{} {}",
+        uuid_unparse(&dev_item.fsid),
+        if dev_item.fsid == *expected_fsid {
+            "[match]"
+        } else {
+            "[DON'T MATCH]"
+        }
+    )?;
+    writeln!(out, "dev_item.type\t\t{}", dev_item.r#type.get())?;
+    writeln!(out, "dev_item.total_bytes\t{}", dev_item.total_bytes.get())?;
+    writeln!(out, "dev_item.bytes_used\t{}", dev_item.bytes_used.get())?;
+    writeln!(out, "dev_item.io_align\t{}", dev_item.io_align.get())?;
+    writeln!(out, "dev_item.io_width\t{}", dev_item.io_width.get())?;
+    writeln!(out, "dev_item.sector_size\t{}", dev_item.sector_size.get())?;
+    writeln!(out, "dev_item.devid\t\t{}", dev_item.devid.get())?;
+    writeln!(out, "dev_item.dev_group\t{}", dev_item.dev_group.get())?;
+    writeln!(out, "dev_item.seek_speed\t{}", dev_item.seek_speed)?;
+    writeln!(out, "dev_item.bandwidth\t{}", dev_item.bandwidth)?;
+    writeln!(out, "dev_item.generation\t{}", dev_item.generation.get())?;
+
+    if full {
+        writeln!(out, "sys_chunk_array[{}]:", limits::SYSTEM_CHUNK_ARRAY_SIZE)?;
+        print_sys_chunk_array(out, sb)?;
+        writeln!(out, "backup_roots[{}]:", limits::NUM_BACKUP_ROOTS)?;
+        print_backup_roots(out, sb)?;
+    }
+    Ok(())
+}

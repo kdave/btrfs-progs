@@ -11,6 +11,9 @@ For evaluation only. Not part of the default build and not installed.
 ## Layout
 
 - `src/disk/`: on-disk format definitions (no I/O).
+- `src/main.rs`, `src/cmds/`: the `btrfs-rs` command, with the same command and
+  subcommand layout as `btrfs`. Implemented so far: `inspect-internal
+  dump-super`.
 
 ## Building
 
