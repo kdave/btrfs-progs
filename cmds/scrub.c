@@ -1969,6 +1969,8 @@ static int cmd_scrub_status(const struct cmd_struct *cmd, int argc, char **argv)
 		}
 	} else {
 		u64 total_bytes_used = 0;
+		u64 scrubbed_device_bytes = 0;
+		u64 nr_scrubbed_devices = 0;
 		struct btrfs_ioctl_space_info *sp = si_args->spaces;
 		u64 limit = 0;
 
@@ -1984,15 +1986,27 @@ static int cmd_scrub_status(const struct cmd_struct *cmd, int argc, char **argv)
 							di_args[i].devid);
 			if (!last_scrub)
 				continue;
+			++nr_scrubbed_devices;
+			scrubbed_device_bytes = di_args[i].bytes_used;
 			add_to_fs_stat(&last_scrub->p, &last_scrub->stats,
 					&fs_stat);
 		}
-		for (i = 0; i < si_args->total_spaces; i++, sp++) {
-			const int index = btrfs_bg_flags_to_raid_index(sp->flags);
-			const int factor = btrfs_raid_array[index].ncopies;
+		if (nr_scrubbed_devices == 1 && fi_args.num_devices > 1) {
+			/*
+			 * A scrub is either for the whole filesystem or for a
+			 * single device. For the single device use its used
+			 * bytes, the whole filesystem total would make the
+			 * progress and ETA wrong.
+			 */
+			total_bytes_used = scrubbed_device_bytes;
+		} else {
+			for (i = 0; i < si_args->total_spaces; i++, sp++) {
+				const int index = btrfs_bg_flags_to_raid_index(sp->flags);
+				const int factor = btrfs_raid_array[index].ncopies;
 
-			/* This is still slightly off for RAID56 */
-			total_bytes_used += sp->used_bytes * factor;
+				/* This is still slightly off for RAID56 */
+				total_bytes_used += sp->used_bytes * factor;
+			}
 		}
 		print_fs_stat(&fs_stat, print_raw, total_bytes_used,
 			      fi_args.num_devices, limit);
