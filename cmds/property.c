@@ -168,6 +168,18 @@ static int prop_label(enum prop_object_type type,
 	return ret;
 }
 
+static bool is_valid_compression(const char *value)
+{
+	if (value[0] == '\0')
+		return true;
+
+	return strcmp(value, "no") == 0 ||
+	       strcmp(value, "none") == 0 ||
+	       strcmp(value, "zlib") == 0 ||
+	       strcmp(value, "lzo") == 0 ||
+	       strcmp(value, "zstd") == 0;
+}
+
 static int prop_compression(enum prop_object_type type,
 			    const char *object,
 			    const char *name,
@@ -180,6 +192,16 @@ static int prop_compression(enum prop_object_type type,
 	char *buf = NULL;
 	char *xattr_name = NULL;
 	int open_flags = value ? O_RDWR : O_RDONLY;
+
+	if (value) {
+		bool valid = is_valid_compression(value);
+
+		if (!valid) {
+			error("invalid compression value: %s", value);
+			error("supported values are: no, none, zlib, lzo, zstd");
+			return -EINVAL;
+		}
+	}
 
 	fd = btrfs_open_path(object, open_flags == O_RDWR, false);
 	if (fd < 0) {

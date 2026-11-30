@@ -49,6 +49,12 @@ compression
                 This has changed in version 5.18 of btrfs-progs and
                 requires kernel 5.14 or newer to work.
 
+        Only these algorithm names are accepted, a compression level is not
+        part of the inode property. Use the mount option
+        ``compress=zstd:LEVEL`` or
+        :manref:`btrfs-filesystem(8)` ``defragment -czstd:LEVEL`` to set a
+        compression level.
+
 Subvolume properties
 ^^^^^^^^^^^^^^^^^^^^
 
