@@ -16,7 +16,7 @@ use crate::disk::block::{self, item_data, View};
 use crate::disk::consts::{incompat, objectid, super_offset};
 use crate::disk::{Key, KeyType, SuperBlock};
 
-use crate::fs::device::{open_device, Device};
+use crate::fs::device::{open_device, scan_devices, Device};
 use crate::fs::superblock::check_compatibility;
 use crate::fs::tree_block::{read_tree_block, Check};
 use crate::fs::volumes::{parse_chunk, read_sys_array, ChunkMap};
@@ -49,12 +49,17 @@ pub struct Fs {
 
 impl Fs {
     /// Open the filesystem of `device`, with the primary superblock of it.
+    /// If the filesystem has multiple devices, scans for the other devices
+    /// using `libblkid`.
     pub fn open(device: &Path) -> Result<Fs> {
         let sb_bytenr = super_offset(0);
         let (first, superblock) = open_device(device, sb_bytenr)?;
         check_compatibility(&superblock)?;
 
-        let devices = vec![first];
+        let mut devices = vec![first];
+        if superblock.num_devices.get() > 1 {
+            scan_devices(device, &superblock, &mut devices);
+        }
 
         let sectorsize = superblock.sectorsize.get();
         let csum_type = superblock.csum_type.get();
