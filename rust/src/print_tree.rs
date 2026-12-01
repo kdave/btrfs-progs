@@ -3,12 +3,12 @@
 
 use std::io::{self, Write};
 
-use btrfs_rs::disk::block::View;
+use btrfs_rs::disk::block::{item_data, View};
 use btrfs_rs::disk::consts::{
     backref_rev, block_group, compat_ro, header_flag, incompat, limits, magic, objectid, super_flag,
 };
 use btrfs_rs::disk::{
-    csum, Chunk, DiskKey, Header, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock,
+    csum, Chunk, DevItem, DiskKey, Header, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock,
 };
 use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, IntoBytes};
@@ -251,14 +251,91 @@ pub fn print_node(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
     Ok(())
 }
 
+/// `print_dev_item()`, `data` is the item payload.
+pub fn print_dev_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((dev, _)) = DevItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tdev item invalid");
+    };
+    writeln!(
+        out,
+        "\t\tdevid {} total_bytes {} bytes_used {}",
+        dev.devid.get(),
+        dev.total_bytes.get(),
+        dev.bytes_used.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tio_align {} io_width {} sector_size {} type {}",
+        dev.io_align.get(),
+        dev.io_width.get(),
+        dev.sector_size.get(),
+        dev.r#type.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tgeneration {} start_offset {} dev_group {}",
+        dev.generation.get(),
+        dev.start_offset.get(),
+        dev.dev_group.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tseek_speed {} bandwidth {}",
+        dev.seek_speed, dev.bandwidth
+    )?;
+    writeln!(out, "\t\tuuid {}", uuid_unparse(&dev.uuid))?;
+    writeln!(out, "\t\tfsid {}", uuid_unparse(&dev.fsid))
+}
+
+/// `btrfs_print_tree()` / `__btrfs_print_leaf()` for a leaf.
+pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
+    let View::Leaf {
+        header,
+        items,
+        data,
+    } = view
+    else {
+        panic!("print_leaf called on a node");
+    };
+
+    let leaf_data_size = (fs.nodesize as usize).saturating_sub(size_of::<Header>());
+    let free_space = if let Some(last) = items.last() {
+        (last.offset.get() as usize).saturating_sub(std::mem::size_of_val(*items)) as u32
+    } else {
+        leaf_data_size as u32
+    };
+
+    print_header_info(out, header, free_space)?;
+
+    for (i, item) in items.iter().enumerate() {
+        write!(out, "\titem {i} ")?;
+        print_key(out, &item.key)?;
+        writeln!(
+            out,
+            " itemoff {} itemsize {}",
+            item.offset.get(),
+            item.size.get()
+        )?;
+
+        let Ok(item_payload) = item_data(data, item) else {
+            writeln!(out, "\t\titem data out of range")?;
+            continue;
+        };
+
+        match KeyType(item.key.r#type) {
+            KeyType::CHUNK_ITEM => print_chunk_item(out, item_payload)?,
+            KeyType::DEV_ITEM => print_dev_item(out, item_payload)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `btrfs_print_tree()` for any tree block.
 pub fn print_tree(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
     match view {
         View::Node { .. } => print_node(out, fs, view),
-        View::Leaf { .. } => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "leaf printing is not supported yet",
-        )),
+        View::Leaf { .. } => print_leaf(out, fs, view),
     }
 }
 
@@ -728,6 +805,7 @@ pub fn print_superblock(out: &mut impl Write, sb: &SuperBlock, full: bool) -> io
 mod tests {
     use super::*;
     use btrfs_rs::disk::block;
+    use btrfs_rs::disk::Item;
     use btrfs_rs::sizes::*;
     use zerocopy::FromZeros;
 
@@ -785,5 +863,115 @@ mod tests {
         assert!(output.contains("fs uuid 22222222-2222-2222-2222-222222222222"));
         assert!(output.contains("chunk uuid 33333333-3333-3333-3333-333333333333"));
         assert!(output.contains("\tkey (256 INODE_ITEM 0) block 2097152 gen 42"));
+    }
+
+    #[test]
+    fn print_leaf_format() {
+        let mut header = Header::new_zeroed();
+        header.bytenr = (SZ_1M as u64).into();
+        header.level = 0;
+        header.nritems = 2.into();
+        header.generation = 42.into();
+        header.owner = objectid::CHUNK_TREE.into();
+        header.flags = (header_flag::WRITTEN | (1u64 << backref_rev::SHIFT)).into();
+        header.fsid = [0x22; 16];
+        header.chunk_tree_uuid = [0x33; 16];
+
+        let mut dev = DevItem::new_zeroed();
+        dev.devid = 1.into();
+        dev.total_bytes = (SZ_1G as u64).into();
+        dev.bytes_used = (SZ_1M as u64).into();
+        dev.io_align = (SZ_4K as u32).into();
+        dev.io_width = (SZ_4K as u32).into();
+        dev.sector_size = (SZ_4K as u32).into();
+        dev.r#type = 0.into();
+        dev.uuid = [0x44; 16];
+        dev.fsid = [0x22; 16];
+
+        let mut chunk = Chunk::new_zeroed();
+        chunk.length = (SZ_1M as u64).into();
+        chunk.owner = 2.into();
+        chunk.stripe_len = (SZ_64K as u64).into();
+        chunk.r#type = block_group::SYSTEM.into();
+        chunk.num_stripes = 1.into();
+        chunk.sub_stripes = 1.into();
+
+        let mut stripe = Stripe::new_zeroed();
+        stripe.devid = 1.into();
+        stripe.offset = 0.into();
+
+        let dev_bytes = dev.as_bytes();
+        let chunk_bytes = [chunk.as_bytes(), stripe.as_bytes()].concat();
+
+        let mut buf = vec![0u8; SZ_16K];
+        buf[..size_of::<Header>()].copy_from_slice(header.as_bytes());
+
+        let dev_size = dev_bytes.len() as u32;
+        let chunk_size = chunk_bytes.len() as u32;
+
+        let dev_off = (SZ_16K - size_of::<Header>()) as u32 - dev_size;
+        let chunk_off = dev_off - chunk_size;
+
+        let item0 = Item {
+            key: DiskKey {
+                objectid: 1.into(),
+                r#type: KeyType::DEV_ITEM.0,
+                offset: 1.into(),
+            },
+            offset: dev_off.into(),
+            size: dev_size.into(),
+        };
+
+        let item1 = Item {
+            key: DiskKey {
+                objectid: objectid::FIRST_CHUNK_TREE.into(),
+                r#type: KeyType::CHUNK_ITEM.0,
+                offset: (SZ_1M as u64).into(),
+            },
+            offset: chunk_off.into(),
+            size: chunk_size.into(),
+        };
+
+        let items_start = size_of::<Header>();
+        buf[items_start..items_start + size_of::<Item>()].copy_from_slice(item0.as_bytes());
+        buf[items_start + size_of::<Item>()..items_start + 2 * size_of::<Item>()]
+            .copy_from_slice(item1.as_bytes());
+
+        let payload_start = size_of::<Header>() + dev_off as usize;
+        buf[payload_start..payload_start + dev_size as usize].copy_from_slice(dev_bytes);
+        let chunk_payload_start = size_of::<Header>() + chunk_off as usize;
+        buf[chunk_payload_start..chunk_payload_start + chunk_size as usize]
+            .copy_from_slice(&chunk_bytes);
+
+        let view = block::parse_block(&buf).unwrap();
+
+        let mut sb = SuperBlock::new_zeroed();
+        sb.nodesize = (SZ_16K as u32).into();
+        sb.sectorsize = (SZ_4K as u32).into();
+        sb.magic = magic::BTRFS.into();
+
+        let fs = Fs {
+            superblock: Box::new(sb),
+            devices: Vec::new(),
+            chunks: Default::default(),
+            sectorsize: SZ_4K as u32,
+            nodesize: SZ_16K as u32,
+            csum_type: 0,
+            csum_size: 4,
+            metadata_fsid: [0x22; 16],
+            tree_root: btrfs_rs::fs::Root::default(),
+            chunk_root: btrfs_rs::fs::Root::default(),
+        };
+
+        let mut out = Vec::new();
+        print_leaf(&mut out, &fs, &view).unwrap();
+        let output = String::from_utf8(out).unwrap();
+
+        assert!(output.contains("leaf 1048576 items 2 free space"));
+        assert!(output.contains("owner CHUNK_TREE"));
+        assert!(output.contains("\titem 0 key (DEV_ITEMS DEV_ITEM 1)"));
+        assert!(output.contains("devid 1 total_bytes 1073741824 bytes_used 1048576"));
+        assert!(output.contains("\titem 1 key (FIRST_CHUNK_TREE CHUNK_ITEM 1048576)"));
+        assert!(output.contains("length 1048576 owner 2 stripe_len 65536 type SYSTEM"));
     }
 }

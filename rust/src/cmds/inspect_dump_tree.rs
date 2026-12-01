@@ -86,7 +86,7 @@ pub fn run(args: Args) -> Result {
 mod tests {
     use super::*;
     use btrfs_rs::disk::consts::{block_group, csum_type, limits, magic, objectid, super_offset};
-    use btrfs_rs::disk::{csum, Chunk, DiskKey, Header, Item, KeyPtr, KeyType, SuperBlock};
+    use btrfs_rs::disk::{csum, Chunk, DiskKey, Header, Item, KeyPtr, KeyType, Stripe, SuperBlock};
     use btrfs_rs::sizes::*;
     use zerocopy::{FromZeros, IntoBytes};
 
@@ -103,9 +103,11 @@ mod tests {
         chunk.sector_size = (SZ_4K as u32).into();
         chunk.num_stripes = 1.into();
         chunk.sub_stripes = 1.into();
-        chunk.stripe.devid = 1.into();
-        chunk.stripe.offset = start.into();
-        chunk.as_bytes().to_vec()
+
+        let mut stripe = Stripe::new_zeroed();
+        stripe.devid = 1.into();
+        stripe.offset = start.into();
+        [chunk.as_bytes(), stripe.as_bytes()].concat()
     }
 
     fn chunk_key(start: u64) -> DiskKey {
@@ -259,13 +261,13 @@ mod tests {
     }
 
     #[test]
-    fn dump_tree_leaf_is_rejected_as_unsupported() {
+    fn dump_tree_leaf_succeeds() {
         let dev = TestDevice::new("leaf", &device_image_with_node(0x120000));
-        // CHUNK_ROOT is a leaf (level 0)
+        // CHUNK_ROOT is a leaf (level 0) containing CHUNK_ITEM
         let args = Args {
             block: vec![CHUNK_ROOT],
             device: dev.0.clone(),
         };
-        assert!(run(args).is_err());
+        assert!(run(args).is_ok());
     }
 }
