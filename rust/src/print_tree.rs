@@ -7,13 +7,14 @@ use chrono::{DateTime, Local};
 
 use btrfs_rs::disk::block::{item_data, View};
 use btrfs_rs::disk::consts::{
-    backref_rev, block_group, compat_ro, compress_type, file_extent_type, file_type, header_flag,
-    incompat, inode_flag, limits, magic, objectid, root_flag, super_flag,
+    backref_rev, block_group, compat_ro, compress_type, extent_flag, file_extent_type, file_type,
+    header_flag, incompat, inode_flag, limits, magic, objectid, root_flag, super_flag,
 };
 use btrfs_rs::disk::{
-    csum, Chunk, DevItem, DirItem, DirLogItem, DiskKey, FileExtentItem, Header, InodeExtref,
-    InodeItem, InodeRef, KeyPtr, KeyType, RootBackup, RootItem, RootRef, Stripe, SuperBlock,
-    Timespec, LEGACY_ROOT_ITEM_SIZE,
+    csum, BlockGroupItem, Chunk, DevItem, DirItem, DirLogItem, DiskKey, ExtentDataRef,
+    ExtentInlineRef, ExtentItem, ExtentOwnerRef, FileExtentItem, Header, InodeExtref, InodeItem,
+    InodeRef, KeyPtr, KeyType, RootBackup, RootItem, RootRef, SharedDataRef, Stripe, SuperBlock,
+    Timespec, TreeBlockInfo, LEGACY_ROOT_ITEM_SIZE,
 };
 use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
@@ -653,6 +654,163 @@ pub fn print_root_ref(out: &mut impl Write, data: &[u8], tag: &str) -> io::Resul
     writeln!(out)
 }
 
+/// `print_block_group_item()`
+pub fn print_block_group_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((bgi, _)) = BlockGroupItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tblock group item invalid");
+    };
+    let flags_str = bg_flags_to_str(bgi.flags.get());
+    writeln!(
+        out,
+        "\t\tblock group used {} chunk_objectid {} flags {flags_str}",
+        bgi.used.get(),
+        bgi.chunk_objectid.get()
+    )
+}
+
+fn hash_extent_data_ref(root_objectid: u64, owner: u64, offset: u64) -> u64 {
+    let high_crc = crc32c::crc32c(&root_objectid.to_le_bytes());
+    let low_crc = crc32c::crc32c(&owner.to_le_bytes());
+    let low_crc = crc32c::crc32c_append(low_crc, &offset.to_le_bytes());
+    ((high_crc as u64) << 31) ^ (low_crc as u64)
+}
+
+fn extent_flags_to_str(flags: u64) -> String {
+    let mut parts = Vec::new();
+    if flags & extent_flag::DATA != 0 {
+        parts.push("DATA");
+    }
+    if flags & extent_flag::TREE_BLOCK != 0 {
+        parts.push("TREE_BLOCK");
+    }
+    if flags & extent_flag::FULL_BACKREF != 0 {
+        parts.push("FULL_BACKREF");
+    }
+    parts.join("|")
+}
+
+/// `print_extent_item()` for `EXTENT_ITEM` and `METADATA_ITEM`.
+pub fn print_extent_item(out: &mut impl Write, key: &DiskKey, data: &[u8]) -> io::Result<()> {
+    let Ok((ei, rest)) = ExtentItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\textent item invalid");
+    };
+    let flags = ei.flags.get();
+    let flags_str = extent_flags_to_str(flags);
+    writeln!(
+        out,
+        "\t\trefs {} gen {} flags {flags_str}",
+        ei.refs.get(),
+        ei.generation.get()
+    )?;
+
+    let is_metadata = KeyType(key.r#type) == KeyType::METADATA_ITEM;
+    let mut offset = 0;
+    if flags & extent_flag::TREE_BLOCK != 0 && !is_metadata {
+        if let Ok((info, _)) = TreeBlockInfo::ref_from_prefix(rest) {
+            write!(out, "\t\ttree block ")?;
+            print_key(out, &info.key)?;
+            writeln!(out, " level {}", info.level)?;
+            offset += size_of::<TreeBlockInfo>();
+        }
+    } else if is_metadata {
+        writeln!(out, "\t\ttree block skinny level {}", key.offset.get())?;
+    }
+
+    let inline_data = &rest[offset..];
+    let mut cur = 0;
+    while cur < inline_data.len() {
+        let Ok((iref, inline_rest)) = ExtentInlineRef::ref_from_prefix(&inline_data[cur..]) else {
+            break;
+        };
+        let iref_type = iref.r#type;
+        let iref_offset = iref.offset.get();
+        match KeyType(iref_type) {
+            KeyType::TREE_BLOCK_REF => {
+                let owner = objectid_string(iref_offset, KeyType(0));
+                writeln!(
+                    out,
+                    "\t\t({iref_type} 0x{iref_offset:x}) tree block backref root {owner}"
+                )?;
+                cur += size_of::<ExtentInlineRef>();
+            }
+            KeyType::SHARED_BLOCK_REF => {
+                writeln!(
+                    out,
+                    "\t\t({iref_type} 0x{iref_offset:x}) shared block backref parent {iref_offset}"
+                )?;
+                cur += size_of::<ExtentInlineRef>();
+            }
+            KeyType::EXTENT_DATA_REF => {
+                let Ok((dref, _)) = ExtentDataRef::ref_from_prefix(&inline_data[cur + 1..]) else {
+                    break;
+                };
+                let root = dref.root.get();
+                let objid = dref.objectid.get();
+                let off = dref.offset.get();
+                let seq = hash_extent_data_ref(root, objid, off);
+                let root_str = objectid_string(root, KeyType(0));
+                writeln!(
+                    out,
+                    "\t\t({iref_type} 0x{seq:x}) extent data backref root {root_str} objectid {objid} offset {off} count {}",
+                    dref.count.get()
+                )?;
+                cur += 1 + size_of::<ExtentDataRef>();
+            }
+            KeyType::SHARED_DATA_REF => {
+                let Ok((sref, _)) = SharedDataRef::ref_from_prefix(inline_rest) else {
+                    break;
+                };
+                writeln!(
+                    out,
+                    "\t\t({iref_type} 0x{iref_offset:x}) shared data backref parent {iref_offset} count {}",
+                    sref.count.get()
+                )?;
+                cur += size_of::<ExtentInlineRef>() + size_of::<SharedDataRef>();
+            }
+            KeyType::EXTENT_OWNER_REF => {
+                writeln!(
+                    out,
+                    "\t\t({iref_type} 0x{iref_offset:x}) extent owner root {iref_offset}"
+                )?;
+                cur += size_of::<ExtentInlineRef>();
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+/// `print_extent_data_ref()`
+pub fn print_extent_data_ref(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((dref, _)) = ExtentDataRef::ref_from_prefix(data) else {
+        return writeln!(out, "\t\textent data ref invalid");
+    };
+    let root_str = objectid_string(dref.root.get(), KeyType(0));
+    writeln!(
+        out,
+        "\t\textent data backref root {root_str} objectid {} offset {} count {}",
+        dref.objectid.get(),
+        dref.offset.get(),
+        dref.count.get()
+    )
+}
+
+/// `print_shared_data_ref()`
+pub fn print_shared_data_ref(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((sref, _)) = SharedDataRef::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tshared data ref invalid");
+    };
+    writeln!(out, "\t\tshared data backref count {}", sref.count.get())
+}
+
+/// `print_extent_owner_ref()`
+pub fn print_extent_owner_ref(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((oref, _)) = ExtentOwnerRef::ref_from_prefix(data) else {
+        return writeln!(out, "\t\textent owner ref invalid");
+    };
+    writeln!(out, "\t\textent owner root {}", oref.root_id.get())
+}
+
 /// `btrfs_print_tree()` / `__btrfs_print_leaf()` for a leaf.
 pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
     let View::Leaf {
@@ -705,6 +863,16 @@ pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
             KeyType::ROOT_REF => print_root_ref(out, item_payload, "ref")?,
             KeyType::ROOT_BACKREF => print_root_ref(out, item_payload, "backref")?,
             KeyType::ORPHAN_ITEM => writeln!(out, "\t\torphan item")?,
+            KeyType::BLOCK_GROUP_ITEM => print_block_group_item(out, item_payload)?,
+            KeyType::EXTENT_ITEM | KeyType::METADATA_ITEM => {
+                print_extent_item(out, &item.key, item_payload)?;
+            }
+            KeyType::TREE_BLOCK_REF => writeln!(out, "\t\ttree block backref")?,
+            KeyType::SHARED_BLOCK_REF => writeln!(out, "\t\tshared block backref")?,
+            KeyType::EXTENT_DATA_REF => print_extent_data_ref(out, item_payload)?,
+            KeyType::SHARED_DATA_REF => print_shared_data_ref(out, item_payload)?,
+            KeyType::EXTENT_OWNER_REF => print_extent_owner_ref(out, item_payload)?,
+            KeyType::EXTENT_REF_V0 => writeln!(out, "\t\textent ref v0 (deprecated)")?,
             _ => {}
         }
     }
@@ -1424,5 +1592,39 @@ mod tests {
         print_root_ref(&mut out, &rr_bytes, "ref").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("root ref key dirid 256 sequence 1 name subvol_1"));
+    }
+
+    #[test]
+    fn print_extent_tree_items() {
+        let mut out = Vec::new();
+        let mut bgi = BlockGroupItem::new_zeroed();
+        bgi.used = (SZ_1M as u64).into();
+        bgi.chunk_objectid = 256.into();
+        bgi.flags = block_group::METADATA.into();
+        print_block_group_item(&mut out, bgi.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("block group used 1048576 chunk_objectid 256 flags METADATA"));
+
+        let mut out = Vec::new();
+        let key = DiskKey {
+            objectid: (SZ_1M as u64).into(),
+            r#type: KeyType::METADATA_ITEM.0,
+            offset: 0.into(),
+        };
+        let mut ei = ExtentItem::new_zeroed();
+        ei.refs = 1.into();
+        ei.generation = 5.into();
+        ei.flags = (extent_flag::TREE_BLOCK | extent_flag::FULL_BACKREF).into();
+        let mut ei_bytes = ei.as_bytes().to_vec();
+        let mut iref = ExtentInlineRef::new_zeroed();
+        iref.r#type = KeyType::TREE_BLOCK_REF.0;
+        iref.offset = objectid::FS_TREE.into();
+        ei_bytes.extend_from_slice(iref.as_bytes());
+
+        print_extent_item(&mut out, &key, &ei_bytes).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("refs 1 gen 5 flags TREE_BLOCK|FULL_BACKREF"));
+        assert!(s.contains("tree block skinny level 0"));
+        assert!(s.contains("tree block backref root FS_TREE"));
     }
 }
