@@ -5,6 +5,7 @@ use std::io;
 use crate::messages::{error, strerror};
 
 pub mod inspect_dump_super;
+pub mod inspect_dump_tree;
 pub mod inspect_internal;
 
 /// The command has failed and already reported why. The exit status is 1.

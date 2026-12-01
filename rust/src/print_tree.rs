@@ -3,10 +3,14 @@
 
 use std::io::{self, Write};
 
+use btrfs_rs::disk::block::View;
 use btrfs_rs::disk::consts::{
-    block_group, compat_ro, header_flag, incompat, limits, magic, objectid, super_flag,
+    backref_rev, block_group, compat_ro, header_flag, incompat, limits, magic, objectid, super_flag,
 };
-use btrfs_rs::disk::{csum, Chunk, DiskKey, KeyType, RootBackup, Stripe, SuperBlock};
+use btrfs_rs::disk::{
+    csum, Chunk, DiskKey, Header, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock,
+};
+use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::messages::error_flushing;
@@ -166,6 +170,95 @@ pub fn print_key(out: &mut impl Write, key: &DiskKey) -> io::Result<()> {
         KeyType::ROOT_ITEM => write!(out, " {offset})"),
         _ if offset == u64::MAX => write!(out, " -1)"),
         _ => write!(out, " {offset})"),
+    }
+}
+
+fn header_flags_to_str(flags: u64) -> String {
+    let mut parts = Vec::new();
+    if flags & header_flag::WRITTEN != 0 {
+        parts.push("WRITTEN");
+    }
+    if flags & header_flag::RELOC != 0 {
+        parts.push("RELOC");
+    }
+    parts.join("|")
+}
+
+pub fn print_header_info(out: &mut impl Write, header: &Header, free_space: u32) -> io::Result<()> {
+    let flags = header.flags.get() & !backref_rev::MASK;
+    let backref_rev = header.flags.get() >> backref_rev::SHIFT;
+    let flags_str = header_flags_to_str(flags);
+    let owner = objectid_string(header.owner.get(), KeyType(0));
+
+    if header.level > 0 {
+        writeln!(
+            out,
+            "node {} level {} items {} free space {} generation {} owner {owner}",
+            header.bytenr.get(),
+            header.level,
+            header.nritems.get(),
+            free_space,
+            header.generation.get(),
+        )?;
+        writeln!(
+            out,
+            "node {} flags 0x{:x}({flags_str}) backref revision {backref_rev}",
+            header.bytenr.get(),
+            flags
+        )?;
+    } else {
+        writeln!(
+            out,
+            "leaf {} items {} free space {} generation {} owner {owner}",
+            header.bytenr.get(),
+            header.nritems.get(),
+            free_space,
+            header.generation.get(),
+        )?;
+        writeln!(
+            out,
+            "leaf {} flags 0x{:x}({flags_str}) backref revision {backref_rev}",
+            header.bytenr.get(),
+            flags
+        )?;
+    }
+    writeln!(out, "fs uuid {}", uuid_unparse(&header.fsid))?;
+    writeln!(out, "chunk uuid {}", uuid_unparse(&header.chunk_tree_uuid))?;
+    Ok(())
+}
+
+/// `btrfs_print_tree()` / `btrfs_print_node()` for a node.
+pub fn print_node(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
+    let View::Node { header, ptrs } = view else {
+        panic!("print_node called on a leaf");
+    };
+
+    let max_ptrs = (fs.nodesize as usize - size_of::<Header>()) / size_of::<KeyPtr>();
+    let free_space = max_ptrs.saturating_sub(ptrs.len()) as u32;
+
+    print_header_info(out, header, free_space)?;
+
+    for ptr in *ptrs {
+        write!(out, "\t")?;
+        print_key(out, &ptr.key)?;
+        writeln!(
+            out,
+            " block {} gen {}",
+            ptr.blockptr.get(),
+            ptr.generation.get()
+        )?;
+    }
+    Ok(())
+}
+
+/// `btrfs_print_tree()` for any tree block.
+pub fn print_tree(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
+    match view {
+        View::Node { .. } => print_node(out, fs, view),
+        View::Leaf { .. } => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "leaf printing is not supported yet",
+        )),
     }
 }
 
@@ -629,4 +722,68 @@ pub fn print_superblock(out: &mut impl Write, sb: &SuperBlock, full: bool) -> io
         print_backup_roots(out, sb)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use btrfs_rs::disk::block;
+    use btrfs_rs::sizes::*;
+    use zerocopy::FromZeros;
+
+    #[test]
+    fn print_node_format() {
+        let mut header = Header::new_zeroed();
+        header.bytenr = (SZ_1M as u64).into();
+        header.level = 1;
+        header.nritems = 1.into();
+        header.generation = 42.into();
+        header.owner = objectid::ROOT_TREE.into();
+        header.flags = (header_flag::WRITTEN | (1u64 << backref_rev::SHIFT)).into();
+        header.fsid = [0x22; 16];
+        header.chunk_tree_uuid = [0x33; 16];
+
+        let mut ptr = KeyPtr::new_zeroed();
+        ptr.key.objectid = 256.into();
+        ptr.key.r#type = KeyType::INODE_ITEM.0;
+        ptr.key.offset = 0.into();
+        ptr.blockptr = (2 * SZ_1M as u64).into();
+        ptr.generation = 42.into();
+
+        let mut buf = vec![0u8; SZ_16K];
+        buf[..size_of::<Header>()].copy_from_slice(header.as_bytes());
+        buf[size_of::<Header>()..size_of::<Header>() + size_of::<KeyPtr>()]
+            .copy_from_slice(ptr.as_bytes());
+
+        let view = block::parse_block(&buf).unwrap();
+
+        let mut sb = SuperBlock::new_zeroed();
+        sb.nodesize = (SZ_16K as u32).into();
+        sb.sectorsize = (SZ_4K as u32).into();
+        sb.magic = magic::BTRFS.into();
+
+        let fs = Fs {
+            superblock: Box::new(sb),
+            devices: Vec::new(),
+            chunks: Default::default(),
+            sectorsize: SZ_4K as u32,
+            nodesize: SZ_16K as u32,
+            csum_type: 0,
+            csum_size: 4,
+            metadata_fsid: [0x22; 16],
+            tree_root: btrfs_rs::fs::Root::default(),
+            chunk_root: btrfs_rs::fs::Root::default(),
+        };
+
+        let mut out = Vec::new();
+        print_node(&mut out, &fs, &view).unwrap();
+        let output = String::from_utf8(out).unwrap();
+
+        assert!(output.contains("node 1048576 level 1 items 1"));
+        assert!(output.contains("owner ROOT_TREE"));
+        assert!(output.contains("flags 0x1(WRITTEN) backref revision 1"));
+        assert!(output.contains("fs uuid 22222222-2222-2222-2222-222222222222"));
+        assert!(output.contains("chunk uuid 33333333-3333-3333-3333-333333333333"));
+        assert!(output.contains("\tkey (256 INODE_ITEM 0) block 2097152 gen 42"));
+    }
 }
