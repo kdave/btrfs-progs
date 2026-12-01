@@ -8,14 +8,15 @@ use chrono::{DateTime, Local};
 use btrfs_rs::disk::block::{item_data, View};
 use btrfs_rs::disk::consts::{
     backref_rev, block_group, compat_ro, compress_type, file_extent_type, file_type, header_flag,
-    incompat, inode_flag, limits, magic, objectid, super_flag,
+    incompat, inode_flag, limits, magic, objectid, root_flag, super_flag,
 };
 use btrfs_rs::disk::{
     csum, Chunk, DevItem, DirItem, DirLogItem, DiskKey, FileExtentItem, Header, InodeExtref,
-    InodeItem, InodeRef, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock, Timespec,
+    InodeItem, InodeRef, KeyPtr, KeyType, RootBackup, RootItem, RootRef, Stripe, SuperBlock,
+    Timespec, LEGACY_ROOT_ITEM_SIZE,
 };
 use btrfs_rs::fs::Fs;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::messages::error_flushing;
 use crate::util::uuid_unparse;
@@ -564,6 +565,94 @@ pub fn print_dir_log_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     writeln!(out, "\t\tdir log end {}", dlog.end.get())
 }
 
+fn root_flags_to_str(flags: u64) -> String {
+    if flags & root_flag::SUBVOL_RDONLY != 0 {
+        "RDONLY".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+/// `print_root_item()`
+pub fn print_root_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    if data.len() < LEGACY_ROOT_ITEM_SIZE {
+        return writeln!(out, "\t\tbad root item size, skipping");
+    }
+
+    let mut ri = RootItem::new_zeroed();
+    let copy_len = data.len().min(size_of::<RootItem>());
+    ri.as_mut_bytes()[..copy_len].copy_from_slice(&data[..copy_len]);
+
+    let flags_str = root_flags_to_str(ri.flags.get());
+    writeln!(
+        out,
+        "\t\tgeneration {} root_dirid {} bytenr {} byte_limit {} bytes_used {}",
+        ri.generation.get(),
+        ri.root_dirid.get(),
+        ri.bytenr.get(),
+        ri.byte_limit.get(),
+        ri.bytes_used.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tlast_snapshot {} flags 0x{:x}({flags_str}) refs {}",
+        ri.last_snapshot.get(),
+        ri.flags.get(),
+        ri.refs.get()
+    )?;
+    write!(out, "\t\tdrop_progress ")?;
+    print_key(out, &ri.drop_progress)?;
+    writeln!(out, " drop_level {}", ri.drop_level)?;
+
+    if data.len() < size_of::<RootItem>() {
+        writeln!(out, "\t\tlevel {}", ri.level)?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "\t\tlevel {} generation_v2 {}",
+        ri.level,
+        ri.generation_v2.get()
+    )?;
+
+    if ri.generation.get() == ri.generation_v2.get() {
+        writeln!(out, "\t\tuuid {}", uuid_unparse(&ri.uuid))?;
+        writeln!(out, "\t\tparent_uuid {}", uuid_unparse(&ri.parent_uuid))?;
+        writeln!(out, "\t\treceived_uuid {}", uuid_unparse(&ri.received_uuid))?;
+        writeln!(
+            out,
+            "\t\tctransid {} otransid {} stransid {} rtransid {}",
+            ri.ctransid.get(),
+            ri.otransid.get(),
+            ri.stransid.get(),
+            ri.rtransid.get()
+        )?;
+        print_timespec(out, "\t\tctime ", &ri.ctime)?;
+        print_timespec(out, "\t\totime ", &ri.otime)?;
+        print_timespec(out, "\t\tstime ", &ri.stime)?;
+        print_timespec(out, "\t\trtime ", &ri.rtime)?;
+    }
+    Ok(())
+}
+
+/// `print_root_ref()`
+pub fn print_root_ref(out: &mut impl Write, data: &[u8], tag: &str) -> io::Result<()> {
+    let Ok((ref_item, rest)) = RootRef::ref_from_prefix(data) else {
+        return writeln!(out, "\t\troot {tag} invalid");
+    };
+    let name_len = ref_item.name_len.get() as usize;
+    let name = rest.get(..name_len).unwrap_or(&[]);
+    write!(
+        out,
+        "\t\troot {tag} key dirid {} sequence {} name ",
+        ref_item.dirid.get(),
+        ref_item.sequence.get()
+    )?;
+    print_escaped_name(out, name)?;
+    writeln!(out)
+}
+
 /// `btrfs_print_tree()` / `__btrfs_print_leaf()` for a leaf.
 pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
     let View::Leaf {
@@ -612,6 +701,10 @@ pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
             KeyType::DIR_LOG_ITEM | KeyType::DIR_LOG_INDEX => {
                 print_dir_log_item(out, item_payload)?;
             }
+            KeyType::ROOT_ITEM => print_root_item(out, item_payload)?,
+            KeyType::ROOT_REF => print_root_ref(out, item_payload, "ref")?,
+            KeyType::ROOT_BACKREF => print_root_ref(out, item_payload, "backref")?,
+            KeyType::ORPHAN_ITEM => writeln!(out, "\t\torphan item")?,
             _ => {}
         }
     }
@@ -1302,5 +1395,34 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("generation 5 type 1 (regular)"));
         assert!(s.contains("extent data disk byte 1048576 nr 4096"));
+    }
+
+    #[test]
+    fn print_root_tree_items() {
+        let mut out = Vec::new();
+        let mut ri = RootItem::new_zeroed();
+        ri.generation = 1.into();
+        ri.generation_v2 = 1.into();
+        ri.bytenr = (SZ_1M as u64).into();
+        ri.level = 0;
+        ri.flags = root_flag::SUBVOL_RDONLY.into();
+        ri.uuid = [0x55; 16];
+        print_root_item(&mut out, ri.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("generation 1 root_dirid 0 bytenr 1048576"));
+        assert!(s.contains("flags 0x1(RDONLY)"));
+        assert!(s.contains("level 0 generation_v2 1"));
+        assert!(s.contains("uuid 55555555-5555-5555-5555-555555555555"));
+
+        let mut out = Vec::new();
+        let mut rr = RootRef::new_zeroed();
+        rr.dirid = 256.into();
+        rr.sequence = 1.into();
+        rr.name_len = 8.into();
+        let mut rr_bytes = rr.as_bytes().to_vec();
+        rr_bytes.extend_from_slice(b"subvol_1");
+        print_root_ref(&mut out, &rr_bytes, "ref").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("root ref key dirid 256 sequence 1 name subvol_1"));
     }
 }
