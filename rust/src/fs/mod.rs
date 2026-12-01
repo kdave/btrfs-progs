@@ -4,13 +4,19 @@
 
 pub mod device;
 pub mod error;
+pub mod root;
+pub mod search;
 pub mod superblock;
+#[cfg(test)]
+pub mod testutil;
 pub mod tree_block;
 pub mod volumes;
 
 pub use error::{Error, Result};
+pub use root::find_root;
+pub use search::{next_item, path_item, prev_item, search_slot, Path, PathEntry};
 
-use std::path::Path;
+use std::path::Path as FilePath;
 
 use crate::disk::block::{self, item_data, View};
 use crate::disk::consts::{incompat, objectid, super_offset};
@@ -51,7 +57,7 @@ impl Fs {
     /// Open the filesystem of `device`, with the primary superblock of it.
     /// If the filesystem has multiple devices, scans for the other devices
     /// using `libblkid`.
-    pub fn open(device: &Path) -> Result<Fs> {
+    pub fn open(device: &FilePath) -> Result<Fs> {
         let sb_bytenr = super_offset(0);
         let (first, superblock) = open_device(device, sb_bytenr)?;
         check_compatibility(&superblock)?;
