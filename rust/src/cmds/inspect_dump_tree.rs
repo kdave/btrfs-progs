@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use btrfs_rs::disk::block;
 use btrfs_rs::disk::consts::objectid;
 use btrfs_rs::disk::{DiskKey, Key, KeyType, RootItem};
+use btrfs_rs::fs::find_root;
 use btrfs_rs::fs::search::{next_item, path_item, search_slot};
 use btrfs_rs::fs::tree_block::{read_tree_block, Check};
 use btrfs_rs::fs::Fs;
@@ -23,8 +24,65 @@ pub struct Args {
     #[arg(short = 'b', long = "block", action = clap::ArgAction::Append)]
     pub block: Vec<u64>,
 
+    /// dump only trees with the given ID or name (can be specified multiple times)
+    #[arg(
+        short = 't',
+        long = "tree",
+        value_name = "TREE_ID",
+        action = clap::ArgAction::Append,
+        value_parser = parse_tree_id,
+        conflicts_with = "block",
+    )]
+    pub tree: Vec<u64>,
+
     /// device to read
     pub device: PathBuf,
+}
+
+fn parse_tree_id(s: &str) -> std::result::Result<u64, String> {
+    if let Ok(id) = s.parse::<u64>() {
+        return Ok(id);
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if let Ok(id) = u64::from_str_radix(hex, 16) {
+            return Ok(id);
+        }
+    }
+
+    let mut clean = s.trim().to_uppercase();
+    if let Some(rest) = clean.strip_prefix("BTRFS_") {
+        clean = rest.to_string();
+    }
+    if let Some(rest) = clean.strip_suffix("_OBJECTID") {
+        clean = rest.to_string();
+    }
+    if let Some(rest) = clean.strip_suffix("_TREE") {
+        clean = rest.to_string();
+    }
+
+    match clean.as_str() {
+        "ROOT" => Ok(objectid::ROOT_TREE),
+        "EXTENT" => Ok(objectid::EXTENT_TREE),
+        "CHUNK" => Ok(objectid::CHUNK_TREE),
+        "DEV" | "DEVICE" => Ok(objectid::DEV_TREE),
+        "FS" => Ok(objectid::FS_TREE),
+        "ROOT_TREE_DIR" | "DIRECTORY" => Ok(objectid::ROOT_TREE_DIR),
+        "CSUM" | "CHECKSUM" => Ok(objectid::CSUM_TREE),
+        "ORPHAN" => Ok(objectid::ORPHAN),
+        "TREE_LOG" | "TREE-LOG" | "LOG" => Ok(objectid::TREE_LOG),
+        "TREE_LOG_FIXUP" | "TREE-LOG-FIXUP" | "LOG_FIXUP" | "LOG-FIXUP" => {
+            Ok(objectid::TREE_LOG_FIXUP)
+        }
+        "TREE_RELOC" | "TREE-RELOC" | "RELOC" => Ok(objectid::TREE_RELOC),
+        "DATA_RELOC" | "DATA-RELOC" => Ok(objectid::DATA_RELOC_TREE),
+        "EXTENT_CSUM" => Ok(objectid::EXTENT_CSUM),
+        "QUOTA" => Ok(objectid::QUOTA_TREE),
+        "UUID" => Ok(objectid::UUID_TREE),
+        "FREE_SPACE" | "FREE-SPACE" => Ok(objectid::FREE_SPACE_TREE),
+        "BLOCK_GROUP" | "BLOCK-GROUP" => Ok(objectid::BLOCK_GROUP_TREE),
+        "RAID_STRIPE" | "RAID-STRIPE" => Ok(objectid::RAID_STRIPE_TREE),
+        _ => Err(format!("cannot parse tree id: {s}")),
+    }
 }
 
 fn tree_prefix(objectid: u64) -> &'static str {
@@ -54,10 +112,8 @@ fn tree_prefix(objectid: u64) -> &'static str {
 
 fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
     // 1. Root tree
-    if let Err(e) = writeln!(out, "root tree") {
-        return Err(e.into());
-    }
-    if let Err(e) = dump_tree_bfs(
+    writeln!(out, "root tree")?;
+    dump_tree_bfs(
         out,
         fs,
         fs.tree_root.bytenr,
@@ -65,15 +121,11 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
             level: Some(fs.tree_root.level),
             generation: Some(fs.tree_root.generation),
         },
-    ) {
-        return Err(e.into());
-    }
+    )?;
 
     // 2. Chunk tree
-    if let Err(e) = writeln!(out, "chunk tree") {
-        return Err(e.into());
-    }
-    if let Err(e) = dump_tree_bfs(
+    writeln!(out, "chunk tree")?;
+    dump_tree_bfs(
         out,
         fs,
         fs.chunk_root.bytenr,
@@ -81,17 +133,13 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
             level: Some(fs.chunk_root.level),
             generation: Some(fs.chunk_root.generation),
         },
-    ) {
-        return Err(e.into());
-    }
+    )?;
 
     // 3. Log root tree (if present in superblock)
     let log_root = fs.superblock.log_root.get();
     if log_root != 0 {
-        if let Err(e) = writeln!(out, "log root tree") {
-            return Err(e.into());
-        }
-        if let Err(e) = dump_tree_bfs(
+        writeln!(out, "log root tree")?;
+        dump_tree_bfs(
             out,
             fs,
             log_root,
@@ -99,9 +147,7 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
                 level: Some(fs.superblock.log_root_level),
                 generation: None,
             },
-        ) {
-            return Err(e.into());
-        }
+        )?;
     }
 
     // 4. All trees in the tree of tree roots
@@ -151,17 +197,11 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
                 };
 
                 let prefix = tree_prefix(found_key.objectid);
-                if let Err(e) = write!(out, "{prefix} tree key ") {
-                    return Err(e.into());
-                }
-                if let Err(e) = print_key(out, &DiskKey::from(&found_key)) {
-                    return Err(e.into());
-                }
-                if let Err(e) = writeln!(out, " ") {
-                    return Err(e.into());
-                }
+                write!(out, "{prefix} tree key ")?;
+                print_key(out, &DiskKey::from(&found_key))?;
+                writeln!(out, " ")?;
 
-                if let Err(e) = dump_tree_bfs(
+                dump_tree_bfs(
                     out,
                     fs,
                     ri.bytenr.get(),
@@ -169,9 +209,7 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
                         level: Some(ri.level),
                         generation: Some(ri.generation.get()),
                     },
-                ) {
-                    return Err(e.into());
-                }
+                )?;
             }
         }
 
@@ -184,6 +222,88 @@ fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
             }
         }
     }
+
+    Ok(())
+}
+
+fn dump_single_tree(out: &mut impl Write, fs: &Fs, tree_id: u64) -> Result {
+    if tree_id == objectid::ROOT_TREE {
+        writeln!(out, "root tree")?;
+        dump_tree_bfs(
+            out,
+            fs,
+            fs.tree_root.bytenr,
+            &Check {
+                level: Some(fs.tree_root.level),
+                generation: Some(fs.tree_root.generation),
+            },
+        )?;
+        return Ok(());
+    }
+
+    if tree_id == objectid::CHUNK_TREE {
+        writeln!(out, "chunk tree")?;
+        dump_tree_bfs(
+            out,
+            fs,
+            fs.chunk_root.bytenr,
+            &Check {
+                level: Some(fs.chunk_root.level),
+                generation: Some(fs.chunk_root.generation),
+            },
+        )?;
+        return Ok(());
+    }
+
+    if tree_id == objectid::TREE_LOG {
+        let log_root = fs.superblock.log_root.get();
+        if log_root == 0 {
+            error_flushing(out, "cannot print log root tree, no log tree");
+            return Err(Failed);
+        }
+        writeln!(out, "log root tree")?;
+        dump_tree_bfs(
+            out,
+            fs,
+            log_root,
+            &Check {
+                level: Some(fs.superblock.log_root_level),
+                generation: None,
+            },
+        )?;
+        return Ok(());
+    }
+
+    let root = match find_root(fs, tree_id) {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            error_flushing(out, format!("cannot find root for tree {tree_id}"));
+            return Err(Failed);
+        }
+        Err(e) => {
+            error_flushing(
+                out,
+                format!("failed to read root item for tree {tree_id}: {e}"),
+            );
+            return Err(Failed);
+        }
+    };
+
+    let prefix = tree_prefix(tree_id);
+    let disk_key = DiskKey::from(&root.key);
+    write!(out, "{prefix} tree key ")?;
+    print_key(out, &disk_key)?;
+    writeln!(out, " ")?;
+
+    dump_tree_bfs(
+        out,
+        fs,
+        root.bytenr,
+        &Check {
+            level: Some(root.level),
+            generation: Some(root.generation),
+        },
+    )?;
 
     Ok(())
 }
@@ -202,9 +322,7 @@ pub fn run(args: Args) -> Result {
         }
     };
 
-    if args.block.is_empty() {
-        dump_full_tree(&mut out, &fs)?;
-    } else {
+    if !args.block.is_empty() {
         let mut blocks = args.block;
         blocks.sort_unstable();
         blocks.dedup();
@@ -237,6 +355,12 @@ pub fn run(args: Args) -> Result {
                 return Err(Failed);
             }
         }
+    } else if !args.tree.is_empty() {
+        for tree_id in args.tree {
+            dump_single_tree(&mut out, &fs, tree_id)?;
+        }
+    } else {
+        dump_full_tree(&mut out, &fs)?;
     }
 
     out.flush()?;
@@ -395,6 +519,7 @@ mod tests {
         let dev = TestDevice::new("fulldump", &device_image_with_node(0x120000));
         let args = Args {
             block: Vec::new(),
+            tree: Vec::new(),
             device: dev.0.clone(),
         };
         assert!(run(args).is_ok());
@@ -406,6 +531,7 @@ mod tests {
         let dev = TestDevice::new("node", &device_image_with_node(node_bytenr));
         let args = Args {
             block: vec![node_bytenr],
+            tree: Vec::new(),
             device: dev.0.clone(),
         };
         assert!(run(args).is_ok());
@@ -417,6 +543,7 @@ mod tests {
         let dev = TestDevice::new("multiple", &device_image_with_node(node_bytenr));
         let args = Args {
             block: vec![node_bytenr, node_bytenr],
+            tree: Vec::new(),
             device: dev.0.clone(),
         };
         assert!(run(args).is_ok());
@@ -428,8 +555,50 @@ mod tests {
         // CHUNK_ROOT is a leaf (level 0) containing CHUNK_ITEM
         let args = Args {
             block: vec![CHUNK_ROOT],
+            tree: Vec::new(),
             device: dev.0.clone(),
         };
         assert!(run(args).is_ok());
+    }
+
+    #[test]
+    fn dump_tree_single_tree_option_succeeds() {
+        let dev = TestDevice::new("singletree", &device_image_with_node(0x120000));
+        let args = Args {
+            block: Vec::new(),
+            tree: vec![objectid::CHUNK_TREE],
+            device: dev.0.clone(),
+        };
+        assert!(run(args).is_ok());
+    }
+
+    #[test]
+    fn dump_tree_duplicated_tree_option_succeeds() {
+        let dev = TestDevice::new("duptree", &device_image_with_node(0x120000));
+        let args = Args {
+            block: Vec::new(),
+            tree: vec![objectid::CHUNK_TREE, objectid::CHUNK_TREE],
+            device: dev.0.clone(),
+        };
+        assert!(run(args).is_ok());
+    }
+
+    #[test]
+    fn parse_tree_id_names() {
+        assert_eq!(parse_tree_id("root").unwrap(), objectid::ROOT_TREE);
+        assert_eq!(parse_tree_id("ROOT_TREE").unwrap(), objectid::ROOT_TREE);
+        assert_eq!(
+            parse_tree_id("BTRFS_ROOT_TREE_OBJECTID").unwrap(),
+            objectid::ROOT_TREE
+        );
+        assert_eq!(parse_tree_id("chunk").unwrap(), objectid::CHUNK_TREE);
+        assert_eq!(parse_tree_id("extent").unwrap(), objectid::EXTENT_TREE);
+        assert_eq!(parse_tree_id("device").unwrap(), objectid::DEV_TREE);
+        assert_eq!(parse_tree_id("fs").unwrap(), objectid::FS_TREE);
+        assert_eq!(parse_tree_id("csum").unwrap(), objectid::CSUM_TREE);
+        assert_eq!(parse_tree_id("checksum").unwrap(), objectid::CSUM_TREE);
+        assert_eq!(parse_tree_id("5").unwrap(), 5);
+        assert_eq!(parse_tree_id("0x100").unwrap(), 256);
+        assert!(parse_tree_id("invalid_name").is_err());
     }
 }
