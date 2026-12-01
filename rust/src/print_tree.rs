@@ -1,11 +1,12 @@
 //! Text output of on-disk structures that several commands print, see
 //! `kernel-shared/print-tree.c`.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 
 use chrono::{DateTime, Local};
 
-use btrfs_rs::disk::block::{item_data, View};
+use btrfs_rs::disk::block::{self, item_data, View};
 use btrfs_rs::disk::consts::{
     backref_rev, block_group, compat_ro, compress_type, extent_flag, file_extent_type, file_type,
     header_flag, incompat, inode_flag, limits, magic, objectid, root_flag, super_flag,
@@ -17,6 +18,7 @@ use btrfs_rs::disk::{
     QgroupLimitItem, QgroupStatusItem, RaidStride, RootBackup, RootItem, RootRef, SharedDataRef,
     Stripe, SuperBlock, Timespec, TreeBlockInfo, LEGACY_ROOT_ITEM_SIZE,
 };
+use btrfs_rs::fs::tree_block::{read_tree_block, Check};
 use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
@@ -1034,6 +1036,55 @@ pub fn print_tree(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
         View::Node { .. } => print_node(out, fs, view),
         View::Leaf { .. } => print_leaf(out, fs, view),
     }
+}
+
+/// Dumps an entire tree in BFS order (level by level, left to right).
+/// Mirrors C `bfs_print_children()` / `btrfs_print_tree()` with `BTRFS_PRINT_TREE_BFS`.
+pub fn dump_tree_bfs(
+    out: &mut impl Write,
+    fs: &Fs,
+    root_bytenr: u64,
+    check: &Check,
+) -> io::Result<()> {
+    let mut queue = VecDeque::new();
+    queue.push_back((root_bytenr, *check));
+
+    while let Some((bytenr, check)) = queue.pop_front() {
+        let buf = match read_tree_block(fs, bytenr, &check) {
+            Ok(buf) => buf,
+            Err(e) => {
+                error_flushing(out, format!("failed to read tree block at {bytenr}: {e}"));
+                continue;
+            }
+        };
+
+        let view = match block::parse_block(&buf) {
+            Ok(view) => view,
+            Err(e) => {
+                error_flushing(out, format!("corrupted tree block at {bytenr}: {e}"));
+                continue;
+            }
+        };
+
+        match &view {
+            View::Node { header, ptrs } => {
+                print_node(out, fs, &view)?;
+                for ptr in *ptrs {
+                    queue.push_back((
+                        ptr.blockptr.get(),
+                        Check {
+                            level: Some(header.level - 1),
+                            generation: Some(ptr.generation.get()),
+                        },
+                    ));
+                }
+            }
+            View::Leaf { .. } => {
+                print_leaf(out, fs, &view)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `bg_flags_to_str()` of print-tree.c, including how it joins the names.

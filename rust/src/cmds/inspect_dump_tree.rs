@@ -4,13 +4,17 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 use btrfs_rs::disk::block;
+use btrfs_rs::disk::consts::objectid;
+use btrfs_rs::disk::{DiskKey, Key, KeyType, RootItem};
+use btrfs_rs::fs::search::{next_item, path_item, search_slot};
 use btrfs_rs::fs::tree_block::{read_tree_block, Check};
 use btrfs_rs::fs::Fs;
 use clap::Args as ClapArgs;
 
 use super::{Failed, Result};
 use crate::messages::error_flushing;
-use crate::print_tree::print_tree;
+use crate::print_tree::{dump_tree_bfs, print_key, print_tree};
+use zerocopy::FromBytes;
 
 #[derive(ClapArgs)]
 #[command(override_usage = "btrfs-rs inspect-internal dump-tree [options] <device>")]
@@ -23,16 +27,169 @@ pub struct Args {
     pub device: PathBuf,
 }
 
+fn tree_prefix(objectid: u64) -> &'static str {
+    match objectid {
+        objectid::ROOT_TREE => "root",
+        objectid::EXTENT_TREE => "extent",
+        objectid::CHUNK_TREE => "chunk",
+        objectid::DEV_TREE => "device",
+        objectid::FS_TREE => "fs",
+        objectid::ROOT_TREE_DIR => "directory",
+        objectid::CSUM_TREE => "checksum",
+        objectid::ORPHAN => "orphan",
+        objectid::TREE_LOG => "log",
+        objectid::TREE_LOG_FIXUP => "log fixup",
+        objectid::TREE_RELOC => "reloc",
+        objectid::DATA_RELOC_TREE => "data reloc",
+        objectid::EXTENT_CSUM => "extent checksum",
+        objectid::QUOTA_TREE => "quota",
+        objectid::UUID_TREE => "uuid",
+        objectid::FREE_SPACE_TREE => "free space",
+        objectid::MULTIPLE => "multiple",
+        objectid::BLOCK_GROUP_TREE => "block group",
+        objectid::RAID_STRIPE_TREE => "raid stripe",
+        _ => "file",
+    }
+}
+
+fn dump_full_tree(out: &mut impl Write, fs: &Fs) -> Result {
+    // 1. Root tree
+    if let Err(e) = writeln!(out, "root tree") {
+        return Err(e.into());
+    }
+    if let Err(e) = dump_tree_bfs(
+        out,
+        fs,
+        fs.tree_root.bytenr,
+        &Check {
+            level: Some(fs.tree_root.level),
+            generation: Some(fs.tree_root.generation),
+        },
+    ) {
+        return Err(e.into());
+    }
+
+    // 2. Chunk tree
+    if let Err(e) = writeln!(out, "chunk tree") {
+        return Err(e.into());
+    }
+    if let Err(e) = dump_tree_bfs(
+        out,
+        fs,
+        fs.chunk_root.bytenr,
+        &Check {
+            level: Some(fs.chunk_root.level),
+            generation: Some(fs.chunk_root.generation),
+        },
+    ) {
+        return Err(e.into());
+    }
+
+    // 3. Log root tree (if present in superblock)
+    let log_root = fs.superblock.log_root.get();
+    if log_root != 0 {
+        if let Err(e) = writeln!(out, "log root tree") {
+            return Err(e.into());
+        }
+        if let Err(e) = dump_tree_bfs(
+            out,
+            fs,
+            log_root,
+            &Check {
+                level: Some(fs.superblock.log_root_level),
+                generation: None,
+            },
+        ) {
+            return Err(e.into());
+        }
+    }
+
+    // 4. All trees in the tree of tree roots
+    let key = Key {
+        objectid: 0,
+        r#type: KeyType::ROOT_ITEM,
+        offset: 0,
+    };
+    let (mut path, _) = match search_slot(fs, &fs.tree_root, &key) {
+        Ok(res) => res,
+        Err(e) => {
+            error_flushing(out, format!("cannot read ROOT_ITEM from root tree: {e}"));
+            return Err(Failed);
+        }
+    };
+
+    loop {
+        let item_opt = match path_item(&path) {
+            Ok(item) => item,
+            Err(e) => {
+                error_flushing(out, format!("failed to read item from root tree: {e}"));
+                return Err(Failed);
+            }
+        };
+
+        if let Some((found_key, data)) = item_opt {
+            if found_key.r#type == KeyType::ROOT_ITEM {
+                let Ok((ri, _)) = RootItem::ref_from_prefix(data) else {
+                    error_flushing(
+                        out,
+                        format!(
+                            "bad root item size for key ({} {} {})",
+                            found_key.objectid, found_key.r#type.0, found_key.offset
+                        ),
+                    );
+                    let advanced = match next_item(fs, &mut path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            error_flushing(out, format!("failed to advance item: {e}"));
+                            return Err(Failed);
+                        }
+                    };
+                    if !advanced {
+                        break;
+                    }
+                    continue;
+                };
+
+                let prefix = tree_prefix(found_key.objectid);
+                if let Err(e) = write!(out, "{prefix} tree key ") {
+                    return Err(e.into());
+                }
+                if let Err(e) = print_key(out, &DiskKey::from(&found_key)) {
+                    return Err(e.into());
+                }
+                if let Err(e) = writeln!(out, " ") {
+                    return Err(e.into());
+                }
+
+                if let Err(e) = dump_tree_bfs(
+                    out,
+                    fs,
+                    ri.bytenr.get(),
+                    &Check {
+                        level: Some(ri.level),
+                        generation: Some(ri.generation.get()),
+                    },
+                ) {
+                    return Err(e.into());
+                }
+            }
+        }
+
+        match next_item(fs, &mut path) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                error_flushing(out, format!("failed to advance item in root tree: {e}"));
+                return Err(Failed);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result {
     let mut out = BufWriter::new(io::stdout().lock());
-
-    if args.block.is_empty() {
-        error_flushing(
-            &mut out,
-            "dumping the whole tree is not supported yet; please specify -b <bytenr>",
-        );
-        return Err(Failed);
-    }
 
     let fs = match Fs::open(&args.device) {
         Ok(fs) => fs,
@@ -45,36 +202,40 @@ pub fn run(args: Args) -> Result {
         }
     };
 
-    let mut blocks = args.block;
-    blocks.sort_unstable();
-    blocks.dedup();
+    if args.block.is_empty() {
+        dump_full_tree(&mut out, &fs)?;
+    } else {
+        let mut blocks = args.block;
+        blocks.sort_unstable();
+        blocks.dedup();
 
-    for bytenr in blocks {
-        let buf = match read_tree_block(&fs, bytenr, &Check::default()) {
-            Ok(buf) => buf,
-            Err(e) => {
+        for bytenr in blocks {
+            let buf = match read_tree_block(&fs, bytenr, &Check::default()) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    error_flushing(
+                        &mut out,
+                        format!("failed to read tree block at {bytenr}: {e}"),
+                    );
+                    return Err(Failed);
+                }
+            };
+
+            let view = match block::parse_block(&buf) {
+                Ok(view) => view,
+                Err(e) => {
+                    error_flushing(&mut out, format!("corrupted tree block at {bytenr}: {e}"));
+                    return Err(Failed);
+                }
+            };
+
+            if let Err(e) = print_tree(&mut out, &fs, &view) {
                 error_flushing(
                     &mut out,
-                    format!("failed to read tree block at {bytenr}: {e}"),
+                    format!("failed to print tree block at {bytenr}: {e}"),
                 );
                 return Err(Failed);
             }
-        };
-
-        let view = match block::parse_block(&buf) {
-            Ok(view) => view,
-            Err(e) => {
-                error_flushing(&mut out, format!("corrupted tree block at {bytenr}: {e}"));
-                return Err(Failed);
-            }
-        };
-
-        if let Err(e) = print_tree(&mut out, &fs, &view) {
-            error_flushing(
-                &mut out,
-                format!("failed to print tree block at {bytenr}: {e}"),
-            );
-            return Err(Failed);
         }
     }
 
@@ -162,7 +323,7 @@ mod tests {
         ptr.key.r#type = KeyType::INODE_ITEM.0;
         ptr.key.offset = 0.into();
         ptr.blockptr = child_bytenr.into();
-        ptr.generation = 6.into();
+        ptr.generation = 5.into();
 
         let mut buf = vec![0u8; NODESIZE];
         buf[..HEADER_SIZE].copy_from_slice(header.as_bytes());
@@ -189,6 +350,7 @@ mod tests {
         sb.chunk_root = CHUNK_ROOT.into();
         sb.chunk_root_generation = 5.into();
         sb.root = node_bytenr.into();
+        sb.root_level = 1;
         sb.generation = 6.into();
         sb.dev_item.devid = 1.into();
 
@@ -229,13 +391,13 @@ mod tests {
     }
 
     #[test]
-    fn dump_tree_without_block_option_is_rejected() {
-        let dev = TestDevice::new("noblock", &device_image_with_node(0x120000));
+    fn dump_tree_default_full_dump_succeeds() {
+        let dev = TestDevice::new("fulldump", &device_image_with_node(0x120000));
         let args = Args {
             block: Vec::new(),
             device: dev.0.clone(),
         };
-        assert!(run(args).is_err());
+        assert!(run(args).is_ok());
     }
 
     #[test]
