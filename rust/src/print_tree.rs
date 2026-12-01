@@ -3,12 +3,16 @@
 
 use std::io::{self, Write};
 
+use chrono::{DateTime, Local};
+
 use btrfs_rs::disk::block::{item_data, View};
 use btrfs_rs::disk::consts::{
-    backref_rev, block_group, compat_ro, header_flag, incompat, limits, magic, objectid, super_flag,
+    backref_rev, block_group, compat_ro, compress_type, file_extent_type, file_type, header_flag,
+    incompat, inode_flag, limits, magic, objectid, super_flag,
 };
 use btrfs_rs::disk::{
-    csum, Chunk, DevItem, DiskKey, Header, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock,
+    csum, Chunk, DevItem, DirItem, DirLogItem, DiskKey, FileExtentItem, Header, InodeExtref,
+    InodeItem, InodeRef, KeyPtr, KeyType, RootBackup, Stripe, SuperBlock, Timespec,
 };
 use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, IntoBytes};
@@ -287,6 +291,279 @@ pub fn print_dev_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     writeln!(out, "\t\tfsid {}", uuid_unparse(&dev.fsid))
 }
 
+fn print_escaped_name(out: &mut impl Write, name: &[u8]) -> io::Result<()> {
+    for &b in name {
+        if (0x20..0x7f).contains(&b) && b != b'\\' {
+            write!(out, "{}", b as char)?;
+        } else {
+            write!(out, "\\x{b:02x}")?;
+        }
+    }
+    Ok(())
+}
+
+fn print_timespec(out: &mut impl Write, prefix: &str, timespec: &Timespec) -> io::Result<()> {
+    let sec = timespec.sec.get() as i64;
+    let nsec = timespec.nsec.get();
+    match DateTime::from_timestamp(sec, nsec) {
+        Some(dt) => {
+            let local_dt: DateTime<Local> = DateTime::from(dt);
+            writeln!(
+                out,
+                "{prefix}{sec}.{nsec} ({})",
+                local_dt.format("%Y-%m-%d %H:%M:%S")
+            )
+        }
+        None => writeln!(out, "{prefix}{sec}.{nsec}"),
+    }
+}
+
+fn inode_flags_to_str(flags: u64) -> String {
+    if flags == 0 {
+        return "none".to_string();
+    }
+    let names = [
+        (inode_flag::NODATASUM, "NODATASUM"),
+        (inode_flag::NODATACOW, "NODATACOW"),
+        (inode_flag::READONLY, "READONLY"),
+        (inode_flag::NOCOMPRESS, "NOCOMPRESS"),
+        (inode_flag::PREALLOC, "PREALLOC"),
+        (inode_flag::SYNC, "SYNC"),
+        (inode_flag::IMMUTABLE, "IMMUTABLE"),
+        (inode_flag::APPEND, "APPEND"),
+        (inode_flag::NODUMP, "NODUMP"),
+        (inode_flag::NOATIME, "NOATIME"),
+        (inode_flag::DIRSYNC, "DIRSYNC"),
+        (inode_flag::COMPRESS, "COMPRESS"),
+        (inode_flag::ENCRYPT, "ENCRYPT"),
+    ];
+    let mut parts = Vec::new();
+    for (bit, name) in names {
+        if flags & bit != 0 {
+            parts.push(name);
+        }
+    }
+    if parts.is_empty() {
+        format!("unknown flag: 0x{flags:x}")
+    } else {
+        parts.join("|")
+    }
+}
+
+/// `print_inode_item()`
+pub fn print_inode_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((item, _)) = InodeItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tinode item invalid");
+    };
+    let flags = item.flags.get();
+    let flags_str = inode_flags_to_str(flags);
+    writeln!(
+        out,
+        "\t\tgeneration {} transid {} size {} nbytes {}",
+        item.generation.get(),
+        item.transid.get(),
+        item.size.get(),
+        item.nbytes.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tblock group {} mode {:o} links {} uid {} gid {} rdev {}",
+        item.block_group.get(),
+        item.mode.get(),
+        item.nlink.get(),
+        item.uid.get(),
+        item.gid.get(),
+        item.rdev.get()
+    )?;
+    writeln!(
+        out,
+        "\t\tsequence {} flags 0x{:x}({flags_str})",
+        item.sequence.get(),
+        flags
+    )?;
+    print_timespec(out, "\t\tatime ", &item.atime)?;
+    print_timespec(out, "\t\tctime ", &item.ctime)?;
+    print_timespec(out, "\t\tmtime ", &item.mtime)?;
+    print_timespec(out, "\t\totime ", &item.otime)
+}
+
+/// `print_inode_ref_item()`
+pub fn print_inode_ref_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok((ref_item, rest)) = InodeRef::ref_from_prefix(&data[offset..]) else {
+            break;
+        };
+        let name_len = ref_item.name_len.get() as usize;
+        let name = rest.get(..name_len).unwrap_or(&[]);
+        write!(
+            out,
+            "\t\tindex {} namelen {name_len} name: ",
+            ref_item.index.get()
+        )?;
+        print_escaped_name(out, name)?;
+        writeln!(out)?;
+        offset += size_of::<InodeRef>() + name_len;
+    }
+    Ok(())
+}
+
+/// `print_inode_extref_item()`
+pub fn print_inode_extref_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok((extref, rest)) = InodeExtref::ref_from_prefix(&data[offset..]) else {
+            break;
+        };
+        let name_len = extref.name_len.get() as usize;
+        let name = rest.get(..name_len).unwrap_or(&[]);
+        write!(
+            out,
+            "\t\tindex {} parent {} namelen {name_len} name: ",
+            extref.index.get(),
+            extref.parent_objectid.get()
+        )?;
+        print_escaped_name(out, name)?;
+        writeln!(out)?;
+        offset += size_of::<InodeExtref>() + name_len;
+    }
+    Ok(())
+}
+
+fn dir_item_type_str(ftype: u8) -> &'static str {
+    match ftype {
+        file_type::REG_FILE => "FILE",
+        file_type::DIR => "DIR",
+        file_type::CHRDEV => "CHRDEV",
+        file_type::BLKDEV => "BLKDEV",
+        file_type::FIFO => "FIFO",
+        file_type::SOCK => "SOCK",
+        file_type::SYMLINK => "SYMLINK",
+        file_type::XATTR => "XATTR",
+        _ => "UNKNOWN",
+    }
+}
+
+/// `print_dir_item()`
+pub fn print_dir_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok((di, rest)) = DirItem::ref_from_prefix(&data[offset..]) else {
+            break;
+        };
+        let name_len = di.name_len.get() as usize;
+        let data_len = di.data_len.get() as usize;
+        let total_item = size_of::<DirItem>() + name_len + data_len;
+        if offset + total_item > data.len() {
+            break;
+        }
+
+        write!(out, "\t\tlocation ")?;
+        print_key(out, &di.location)?;
+        writeln!(out, " type {}", dir_item_type_str(di.r#type))?;
+
+        writeln!(
+            out,
+            "\t\ttransid {} data_len {data_len} name_len {name_len}",
+            di.transid.get()
+        )?;
+
+        let name = rest.get(..name_len).unwrap_or(&[]);
+        write!(out, "\t\tname: ")?;
+        print_escaped_name(out, name)?;
+        writeln!(out)?;
+
+        if data_len > 0 {
+            let item_data_slice = rest.get(name_len..name_len + data_len).unwrap_or(&[]);
+            write!(out, "\t\tdata ")?;
+            print_escaped_name(out, item_data_slice)?;
+            writeln!(out)?;
+        }
+
+        offset += total_item;
+    }
+    Ok(())
+}
+
+fn compress_type_str(c: u8) -> &'static str {
+    match c {
+        compress_type::NONE => "none",
+        compress_type::ZLIB => "zlib",
+        compress_type::LZO => "lzo",
+        compress_type::ZSTD => "zstd",
+        _ => "unknown",
+    }
+}
+
+/// `print_file_extent_item()`
+pub fn print_file_extent_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((fi, _)) = FileExtentItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tfile extent invalid");
+    };
+    let gen = fi.generation.get();
+    let extent_type = fi.r#type;
+    let type_str = match extent_type {
+        file_extent_type::INLINE => "inline",
+        file_extent_type::REG => "regular",
+        file_extent_type::PREALLOC => "prealloc",
+        _ => "unknown",
+    };
+    writeln!(out, "\t\tgeneration {gen} type {extent_type} ({type_str})")?;
+
+    let compress_str = compress_type_str(fi.compression);
+    if extent_type == file_extent_type::INLINE {
+        let inline_len = data.len().saturating_sub(21);
+        writeln!(
+            out,
+            "\t\tinline extent data size {inline_len} ram_bytes {} compression {} ({compress_str}) encryption {}",
+            fi.ram_bytes.get(),
+            fi.compression,
+            fi.encryption
+        )
+    } else if extent_type == file_extent_type::PREALLOC {
+        writeln!(
+            out,
+            "\t\tprealloc data disk byte {} nr {}",
+            fi.disk_bytenr.get(),
+            fi.disk_num_bytes.get()
+        )?;
+        writeln!(
+            out,
+            "\t\tprealloc data offset {} nr {}",
+            fi.offset.get(),
+            fi.num_bytes.get()
+        )
+    } else {
+        writeln!(
+            out,
+            "\t\textent data disk byte {} nr {}",
+            fi.disk_bytenr.get(),
+            fi.disk_num_bytes.get()
+        )?;
+        writeln!(
+            out,
+            "\t\textent data offset {} nr {} ram {}",
+            fi.offset.get(),
+            fi.num_bytes.get(),
+            fi.ram_bytes.get()
+        )?;
+        writeln!(
+            out,
+            "\t\textent compression {} ({compress_str})",
+            fi.compression
+        )?;
+        writeln!(out, "\t\textent encryption {}", fi.encryption)
+    }
+}
+
+/// `print_dir_log_item()`
+pub fn print_dir_log_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((dlog, _)) = DirLogItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tdir log item invalid");
+    };
+    writeln!(out, "\t\tdir log end {}", dlog.end.get())
+}
+
 /// `btrfs_print_tree()` / `__btrfs_print_leaf()` for a leaf.
 pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
     let View::Leaf {
@@ -325,6 +602,16 @@ pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
         match KeyType(item.key.r#type) {
             KeyType::CHUNK_ITEM => print_chunk_item(out, item_payload)?,
             KeyType::DEV_ITEM => print_dev_item(out, item_payload)?,
+            KeyType::INODE_ITEM => print_inode_item(out, item_payload)?,
+            KeyType::INODE_REF => print_inode_ref_item(out, item_payload)?,
+            KeyType::INODE_EXTREF => print_inode_extref_item(out, item_payload)?,
+            KeyType::DIR_ITEM | KeyType::DIR_INDEX | KeyType::XATTR_ITEM => {
+                print_dir_item(out, item_payload)?;
+            }
+            KeyType::EXTENT_DATA => print_file_extent_item(out, item_payload)?,
+            KeyType::DIR_LOG_ITEM | KeyType::DIR_LOG_INDEX => {
+                print_dir_log_item(out, item_payload)?;
+            }
             _ => {}
         }
     }
@@ -973,5 +1260,47 @@ mod tests {
         assert!(output.contains("devid 1 total_bytes 1073741824 bytes_used 1048576"));
         assert!(output.contains("\titem 1 key (FIRST_CHUNK_TREE CHUNK_ITEM 1048576)"));
         assert!(output.contains("length 1048576 owner 2 stripe_len 65536 type SYSTEM"));
+    }
+
+    #[test]
+    fn print_subvolume_tree_items() {
+        let mut out = Vec::new();
+
+        let mut inode = InodeItem::new_zeroed();
+        inode.generation = 1.into();
+        inode.size = 100.into();
+        inode.nbytes = 4096.into();
+        inode.nlink = 1.into();
+        inode.mode = 0o100644.into();
+        print_inode_item(&mut out, inode.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("generation 1 transid 0 size 100 nbytes 4096"));
+        assert!(s.contains("mode 100644 links 1"));
+
+        let mut out = Vec::new();
+        let mut di = DirItem::new_zeroed();
+        di.location.objectid = 257.into();
+        di.location.r#type = KeyType::INODE_ITEM.0;
+        di.name_len = 4.into();
+        di.r#type = file_type::REG_FILE;
+        let mut di_bytes = di.as_bytes().to_vec();
+        di_bytes.extend_from_slice(b"test");
+        print_dir_item(&mut out, &di_bytes).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("location key (257 INODE_ITEM 0) type FILE"));
+        assert!(s.contains("name: test"));
+
+        let mut out = Vec::new();
+        let mut fe = FileExtentItem::new_zeroed();
+        fe.generation = 5.into();
+        fe.ram_bytes = 4096.into();
+        fe.r#type = file_extent_type::REG;
+        fe.disk_bytenr = (SZ_1M as u64).into();
+        fe.disk_num_bytes = 4096.into();
+        fe.num_bytes = 4096.into();
+        print_file_extent_item(&mut out, fe.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("generation 5 type 1 (regular)"));
+        assert!(s.contains("extent data disk byte 1048576 nr 4096"));
     }
 }
