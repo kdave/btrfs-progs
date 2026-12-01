@@ -11,10 +11,11 @@ use btrfs_rs::disk::consts::{
     header_flag, incompat, inode_flag, limits, magic, objectid, root_flag, super_flag,
 };
 use btrfs_rs::disk::{
-    csum, BlockGroupItem, Chunk, DevItem, DirItem, DirLogItem, DiskKey, ExtentDataRef,
-    ExtentInlineRef, ExtentItem, ExtentOwnerRef, FileExtentItem, Header, InodeExtref, InodeItem,
-    InodeRef, KeyPtr, KeyType, RootBackup, RootItem, RootRef, SharedDataRef, Stripe, SuperBlock,
-    Timespec, TreeBlockInfo, LEGACY_ROOT_ITEM_SIZE,
+    csum, BlockGroupItem, Chunk, DevExtent, DevItem, DirItem, DirLogItem, DiskKey, ExtentDataRef,
+    ExtentInlineRef, ExtentItem, ExtentOwnerRef, FileExtentItem, FreeSpaceHeader, FreeSpaceInfo,
+    Header, InodeExtref, InodeItem, InodeRef, KeyPtr, KeyType, Le64, QgroupInfoItem,
+    QgroupLimitItem, QgroupStatusItem, RaidStride, RootBackup, RootItem, RootRef, SharedDataRef,
+    Stripe, SuperBlock, Timespec, TreeBlockInfo, LEGACY_ROOT_ITEM_SIZE,
 };
 use btrfs_rs::fs::Fs;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
@@ -811,6 +812,138 @@ pub fn print_extent_owner_ref(out: &mut impl Write, data: &[u8]) -> io::Result<(
     writeln!(out, "\t\textent owner root {}", oref.root_id.get())
 }
 
+/// `print_csum_item()`
+pub fn print_csum_item(out: &mut impl Write, fs: &Fs, offset: u64, data: &[u8]) -> io::Result<()> {
+    let csum_size = if fs.csum_size == 0 { 4 } else { fs.csum_size };
+    let length = (data.len() / csum_size) as u64 * fs.sectorsize as u64;
+    writeln!(out, "\t\trange start {offset} length {length}")
+}
+
+/// `print_free_space_info()`
+pub fn print_free_space_info(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((info, _)) = FreeSpaceInfo::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tfree space info invalid");
+    };
+    writeln!(
+        out,
+        "\t\tfree space info extent count {} flags {}",
+        info.extent_count.get(),
+        info.flags.get()
+    )
+}
+
+/// `print_free_space_header()`
+pub fn print_free_space_header(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((fsh, _)) = FreeSpaceHeader::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tfree space header invalid");
+    };
+    write!(out, "\t\tlocation ")?;
+    print_key(out, &fsh.location)?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "\t\tcache generation {} entries {} bitmaps {}",
+        fsh.generation.get(),
+        fsh.num_entries.get(),
+        fsh.num_bitmaps.get()
+    )
+}
+
+/// `print_dev_extent()`
+pub fn print_dev_extent(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((de, _)) = DevExtent::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tdev extent invalid");
+    };
+    writeln!(out, "\t\tdev extent chunk_tree {}", de.chunk_tree.get())?;
+    writeln!(
+        out,
+        "\t\tchunk_objectid {} chunk_offset {} length {}",
+        de.chunk_objectid.get(),
+        de.chunk_offset.get(),
+        de.length.get()
+    )
+}
+
+/// `print_uuid_item()`
+pub fn print_uuid_item(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    for chunk in data.as_chunks::<{ size_of::<Le64>() }>().0 {
+        if let Ok((subvol_id, _)) = Le64::ref_from_prefix(chunk) {
+            writeln!(out, "\t\tsubvol_id {}", subvol_id.get())?;
+        }
+    }
+    Ok(())
+}
+
+/// `print_qgroup_status()`
+pub fn print_qgroup_status(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((status, _)) = QgroupStatusItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tqgroup status invalid");
+    };
+    writeln!(
+        out,
+        "\t\tversion {} generation {} flags 0x{:x} rescan {}",
+        status.version.get(),
+        status.generation.get(),
+        status.flags.get(),
+        status.rescan.get()
+    )
+}
+
+/// `print_qgroup_info()`
+pub fn print_qgroup_info(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((info, _)) = QgroupInfoItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tqgroup info invalid");
+    };
+    writeln!(out, "\t\tgeneration {}", info.generation.get())?;
+    writeln!(
+        out,
+        "\t\treferenced {} referenced compressed {}",
+        info.rfer.get(),
+        info.rfer_cmpr.get()
+    )?;
+    writeln!(
+        out,
+        "\t\texclusive {} exclusive compressed {}",
+        info.excl.get(),
+        info.excl_cmpr.get()
+    )
+}
+
+/// `print_qgroup_limit()`
+pub fn print_qgroup_limit(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    let Ok((lim, _)) = QgroupLimitItem::ref_from_prefix(data) else {
+        return writeln!(out, "\t\tqgroup limit invalid");
+    };
+    writeln!(out, "\t\tflags 0x{:x}", lim.flags.get())?;
+    writeln!(
+        out,
+        "\t\tmax referenced {} max exclusive {}",
+        lim.max_rfer.get(),
+        lim.max_excl.get()
+    )?;
+    writeln!(
+        out,
+        "\t\trsv referenced {} rsv exclusive {}",
+        lim.rsv_rfer.get(),
+        lim.rsv_excl.get()
+    )
+}
+
+/// `print_raid_stride()`
+pub fn print_raid_stride(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    for chunk in data.as_chunks::<{ size_of::<RaidStride>() }>().0 {
+        if let Ok((stride, _)) = RaidStride::ref_from_prefix(chunk) {
+            writeln!(
+                out,
+                "\t\tstride devid {} physical {}",
+                stride.devid.get(),
+                stride.physical.get()
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// `btrfs_print_tree()` / `__btrfs_print_leaf()` for a leaf.
 pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<()> {
     let View::Leaf {
@@ -846,6 +979,10 @@ pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
             continue;
         };
 
+        if item.key.r#type == 0 && item.key.objectid.get() == objectid::FREE_SPACE {
+            print_free_space_header(out, item_payload)?;
+        }
+
         match KeyType(item.key.r#type) {
             KeyType::CHUNK_ITEM => print_chunk_item(out, item_payload)?,
             KeyType::DEV_ITEM => print_dev_item(out, item_payload)?,
@@ -873,6 +1010,18 @@ pub fn print_leaf(out: &mut impl Write, fs: &Fs, view: &View<'_>) -> io::Result<
             KeyType::SHARED_DATA_REF => print_shared_data_ref(out, item_payload)?,
             KeyType::EXTENT_OWNER_REF => print_extent_owner_ref(out, item_payload)?,
             KeyType::EXTENT_REF_V0 => writeln!(out, "\t\textent ref v0 (deprecated)")?,
+            KeyType::CSUM_ITEM => print_csum_item(out, fs, item.key.offset.get(), item_payload)?,
+            KeyType::FREE_SPACE_INFO => print_free_space_info(out, item_payload)?,
+            KeyType::FREE_SPACE_EXTENT => writeln!(out, "\t\tfree space extent")?,
+            KeyType::FREE_SPACE_BITMAP => writeln!(out, "\t\tfree space bitmap")?,
+            KeyType::DEV_EXTENT => print_dev_extent(out, item_payload)?,
+            KeyType::UUID_KEY_SUBVOL | KeyType::UUID_KEY_RECEIVED_SUBVOL => {
+                print_uuid_item(out, item_payload)?;
+            }
+            KeyType::QGROUP_STATUS => print_qgroup_status(out, item_payload)?,
+            KeyType::QGROUP_INFO => print_qgroup_info(out, item_payload)?,
+            KeyType::QGROUP_LIMIT => print_qgroup_limit(out, item_payload)?,
+            KeyType::RAID_STRIPE => print_raid_stride(out, item_payload)?,
             _ => {}
         }
     }
@@ -1626,5 +1775,52 @@ mod tests {
         assert!(s.contains("refs 1 gen 5 flags TREE_BLOCK|FULL_BACKREF"));
         assert!(s.contains("tree block skinny level 0"));
         assert!(s.contains("tree block backref root FS_TREE"));
+    }
+
+    #[test]
+    fn print_remaining_tree_items() {
+        let mut sb = SuperBlock::new_zeroed();
+        sb.nodesize = (SZ_16K as u32).into();
+        sb.sectorsize = (SZ_4K as u32).into();
+        sb.magic = magic::BTRFS.into();
+
+        let fs = Fs {
+            superblock: Box::new(sb),
+            devices: Vec::new(),
+            chunks: Default::default(),
+            sectorsize: SZ_4K as u32,
+            nodesize: SZ_16K as u32,
+            csum_type: 0,
+            csum_size: 4,
+            metadata_fsid: [0x22; 16],
+            tree_root: btrfs_rs::fs::Root::default(),
+            chunk_root: btrfs_rs::fs::Root::default(),
+        };
+
+        let mut out = Vec::new();
+        let csum_data = [0u8; 8];
+        print_csum_item(&mut out, &fs, 1048576, &csum_data).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("range start 1048576 length 8192"));
+
+        let mut out = Vec::new();
+        let mut de = DevExtent::new_zeroed();
+        de.chunk_tree = 3.into();
+        de.chunk_objectid = 256.into();
+        de.chunk_offset = 1048576.into();
+        de.length = 2097152.into();
+        print_dev_extent(&mut out, de.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("dev extent chunk_tree 3"));
+        assert!(s.contains("chunk_objectid 256 chunk_offset 1048576 length 2097152"));
+
+        let mut out = Vec::new();
+        let mut qg = QgroupStatusItem::new_zeroed();
+        qg.version = 1.into();
+        qg.generation = 10.into();
+        qg.flags = 1.into();
+        print_qgroup_status(&mut out, qg.as_bytes()).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("version 1 generation 10 flags 0x1 rescan 0"));
     }
 }
