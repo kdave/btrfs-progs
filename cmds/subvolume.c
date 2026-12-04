@@ -498,6 +498,7 @@ again:
 	} else {
 		err = btrfs_util_subvolume_get_id(path, &target_subvol_id);
 		if (err) {
+			error("cannot read subvolume id of '%s': %m", path);
 			ret = 1;
 			goto out;
 		}
