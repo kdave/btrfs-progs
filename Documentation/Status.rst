@@ -32,7 +32,7 @@ in following ways:
 -  **OK**: should be safe to use, no known major deficiencies
 -  **mostly OK**: safe for general use, there are some known problems
    that do not affect majority of users
--  **Unstable**: do not use for other then testing purposes, known
+-  **Unstable**: do not use for other than testing purposes, known
    severe problems, missing implementation of some core parts
 
 Please open a `github issue <https://github.com/kdave/btrfs-progs/issues>`__ if:
