@@ -933,8 +933,7 @@ again:
 				ret = 0;
 		}
 		if (ret) {
-			key.type = BTRFS_EXTENT_ITEM_KEY;
-			key.offset = num_bytes;
+			key = orig_key;
 			btrfs_release_path(path);
 			goto again;
 		}
@@ -943,7 +942,8 @@ again:
 	if (ret) {
 		printf("Failed to find [%llu, %u, %llu]\n",
 		       orig_key.objectid, orig_key.type, orig_key.offset);
-		return -ENOENT;
+		err = insert ? -EUCLEAN : -ENOENT;
+		goto out;
 	}
 
 	BUG_ON(ret);
@@ -1198,7 +1198,7 @@ static int insert_inline_extent_backref(struct btrfs_trans_handle *trans,
 				 u64 root_objectid, u64 owner,
 				 u64 offset, int refs_to_add)
 {
-	struct btrfs_extent_inline_ref *iref;
+	struct btrfs_extent_inline_ref *iref = NULL;
 	int ret;
 
 	ret = lookup_inline_extent_backref(trans, root, path, &iref,
@@ -1209,6 +1209,8 @@ static int insert_inline_extent_backref(struct btrfs_trans_handle *trans,
 		ret = update_inline_extent_backref(trans, root, path, iref,
 						   refs_to_add);
 	} else if (ret == -ENOENT) {
+		if (!iref)
+			return -EUCLEAN;
 		ret = setup_inline_extent_backref(root, path, iref,
 						  parent, root_objectid,
 						  owner, offset, refs_to_add);
@@ -1299,6 +1301,10 @@ int btrfs_inc_extent_ref(struct btrfs_trans_handle *trans,
 		err = ret;
 out:
 	btrfs_free_path(path);
+	if (err == -EUCLEAN) {
+		btrfs_abort_transaction(trans, err);
+		return err;
+	}
 	BUG_ON(err);
 	return err;
 }
