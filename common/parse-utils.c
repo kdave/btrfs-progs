@@ -54,7 +54,7 @@ int parse_u64(const char *str, u64 *result)
 		return -EINVAL;
 	errno = 0;
 	val = strtoull(str, &endptr, 10);
-	if (*endptr)
+	if (endptr == str || *endptr)
 		return -EINVAL;
 	if (val == ULLONG_MAX && errno == ERANGE)
 		return -ERANGE;
