@@ -30,6 +30,12 @@ id=$(run_check_stdout "$TOP/btrfs" inspect-internal rootid sub)
 run_check $SUDO_HELPER "$TOP/btrfs" subvolume set-default "$id" .
 check_default_id "$id"
 
+# an empty id is not a number, it must not be read as 0 and reset the default
+id=$(run_check_stdout "$TOP/btrfs" inspect-internal rootid sub)
+run_mustfail "set-default with empty subvolume id" \
+	$SUDO_HELPER "$TOP/btrfs" subvolume set-default "" .
+check_default_id "$id"
+
 run_mustfail "set-default to non existent id" \
 	$SUDO_HELPER "$TOP/btrfs" subvolume set-default 100 .
 
