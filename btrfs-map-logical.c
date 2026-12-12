@@ -38,6 +38,8 @@
 #include "common/extent-cache.h"
 #include "common/extent-tree-utils.h"
 #include "common/string-utils.h"
+#include "common/cpu-utils.h"
+#include "crypto/hash.h"
 #include "cmds/commands.h"
 
 #define BUFFER_SIZE SZ_64K
@@ -207,6 +209,8 @@ int main(int argc, char **argv)
 		}
 	}
 	set_argv0(argv);
+	cpu_detect_flags();
+	hash_init_accel();
 	if (check_argc_min(argc - optind, 1))
 		return 1;
 	if (logical == 0)

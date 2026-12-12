@@ -29,6 +29,8 @@
 #include "common/open-utils.h"
 #include "common/messages.h"
 #include "common/string-utils.h"
+#include "common/cpu-utils.h"
+#include "crypto/hash.h"
 #include "cmds/commands.h"
 
 static const char * const select_super_usage[] = {
@@ -70,6 +72,8 @@ int main(int argc, char **argv)
 		}
 	}
 	set_argv0(argv);
+	cpu_detect_flags();
+	hash_init_accel();
 	if (check_argc_exact(argc - optind, 1))
 		return 1;
 
