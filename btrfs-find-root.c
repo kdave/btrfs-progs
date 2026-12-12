@@ -34,6 +34,8 @@
 #include "common/help.h"
 #include "common/messages.h"
 #include "common/string-utils.h"
+#include "common/cpu-utils.h"
+#include "crypto/hash.h"
 #include "cmds/commands.h"
 
 /*
@@ -381,6 +383,8 @@ int BOX_MAIN(find_root)(int argc, char **argv)
 	}
 
 	set_argv0(argv);
+	cpu_detect_flags();
+	hash_init_accel();
 	if (check_argc_min(argc - optind, 1))
 		return 1;
 
