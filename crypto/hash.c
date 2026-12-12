@@ -193,7 +193,7 @@ void hash_init_accel(void)
 
 int hash_sha256(const u8 *buf, size_t len, u8 *out)
 {
-	botan_hash_t hash;
+	static botan_hash_t hash;
 	static bool initialized = false;
 	int ret;
 
@@ -215,7 +215,7 @@ int hash_sha256(const u8 *buf, size_t len, u8 *out)
 
 int hash_blake2b(const u8 *buf, size_t len, u8 *out)
 {
-	botan_hash_t hash;
+	static botan_hash_t hash;
 	static bool initialized = false;
 	int ret;
 
@@ -249,7 +249,7 @@ void hash_init_accel(void)
 
 int hash_sha256(const u8 *buf, size_t len, u8 *out)
 {
-	EVP_MD_CTX *ctx = NULL;
+	static EVP_MD_CTX *ctx = NULL;
 
 	if (!ctx) {
 		ctx = EVP_MD_CTX_new();
@@ -267,7 +267,7 @@ int hash_sha256(const u8 *buf, size_t len, u8 *out)
 
 int hash_blake2b(const u8 *buf, size_t len, u8 *out)
 {
-	EVP_MD_CTX *ctx = NULL;
+	static EVP_MD_CTX *ctx = NULL;
 	size_t digest_size = 256 / 8;
 	const OSSL_PARAM params[] = {
 		OSSL_PARAM_size_t("size", &digest_size),
