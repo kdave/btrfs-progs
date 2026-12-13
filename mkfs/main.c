@@ -1847,6 +1847,10 @@ int BOX_MAIN(mkfs)(int argc, char **argv)
 	if (ret < 0)
 		goto error;
 
+	/* reproducible_now() exits on invalid input. Check before wiping devices. */
+	if (reproducible_has_source_date())
+		(void)reproducible_now();
+
 	if (*fs_uuid) {
 		uuid_t dummy_uuid;
 
