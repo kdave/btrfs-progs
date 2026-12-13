@@ -66,7 +66,7 @@ To install the libbtrfsutil Python bindings:
 You may disable building some parts like documentation, btrfs-convert or
 backtrace support. See ./configure --help for more.
 
-Specific CFLAGS or LDFLAGS should be set like
+Specific CFLAGS, CPPFLAGS or LDFLAGS should be set like
 
     $ CFLAGS=... LDFLAGS=... ./configure --prefix=/usr
 
