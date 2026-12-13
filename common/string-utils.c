@@ -122,7 +122,7 @@ u64 arg_strtou64(const char *str)
 		if (str[0] == '-')
 			error("%s: negative value is invalid", str);
 		else
-			error("%s is not a valid numeric value", str);
+			error("\"%s\" is not a valid numeric value", str);
 		exit(1);
 	}
 	return value;
@@ -138,7 +138,7 @@ u64 arg_strtou64_with_suffix(const char *str)
 		error("%s is too large", str);
 		exit(1);
 	} else if (ret == -EINVAL) {
-		error("%s is not a valid numeric value with supported size suffixes", str);
+		error("\"%s\" is not a valid numeric value with supported size suffixes", str);
 		exit(1);
 	} else if (ret < 0) {
 		errno = -ret;
