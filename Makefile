@@ -111,6 +111,7 @@ ASFLAGS =
 
 # Common build flags
 CFLAGS = $(SUBST_CFLAGS) \
+	 $(SUBST_CPPFLAGS) \
 	 -std=gnu11 \
 	 -include include/config.h \
 	 -DBTRFS_FLAT_INCLUDES \
@@ -131,6 +132,7 @@ CFLAGS = $(SUBST_CFLAGS) \
 	 $(EXTRA_CFLAGS)
 
 LIBBTRFSUTIL_CFLAGS = $(SUBST_CFLAGS) \
+		      $(SUBST_CPPFLAGS) \
 		      -std=gnu11 \
 		      -D_GNU_SOURCE \
 		      -fPIC \
