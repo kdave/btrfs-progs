@@ -1154,7 +1154,7 @@ static int cmd_filesystem_defrag(const struct cmd_struct *cmd,
 			recursive = true;
 			break;
 		case GETOPT_VAL_NOCOMP:
-			if (compress_level != BTRFS_COMPRESS_NONE) {
+			if (compress_type != BTRFS_COMPRESS_NONE) {
 				error("cannot use --nocomp with compression set");
 				return 1;
 			}
