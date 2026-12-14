@@ -1162,6 +1162,12 @@ static void *prepare_one_device(void *ctx)
 	return NULL;
 }
 
+/* Whether the @len bytes at @str are the whole of @name, not a prefix of it */
+static bool is_compress_name(const char *str, size_t len, const char *name)
+{
+	return len == strlen(name) && strncmp(str, name, len) == 0;
+}
+
 static int parse_compression(const char *str, enum btrfs_compression_type *type,
 			     unsigned int *level)
 {
@@ -1182,11 +1188,11 @@ static int parse_compression(const char *str, enum btrfs_compression_type *type,
 	else
 		type_size = strlen(str);
 
-	if (strncmp(str, "zlib", type_size) == 0) {
+	if (is_compress_name(str, type_size, "zlib")) {
 		*type = BTRFS_COMPRESS_ZLIB;
 		max_level = ZLIB_BTRFS_MAX_LEVEL;
 		default_level = ZLIB_BTRFS_DEFAULT_LEVEL;
-	} else if (strncmp(str, "lzo", type_size) == 0) {
+	} else if (is_compress_name(str, type_size, "lzo")) {
 #if COMPRESSION_LZO
 		*type = BTRFS_COMPRESS_LZO;
 		max_level = 1;
@@ -1195,7 +1201,7 @@ static int parse_compression(const char *str, enum btrfs_compression_type *type,
 		error("lzo support not compiled in");
 		return 1;
 #endif
-	} else if (strncmp(str, "zstd", type_size) == 0) {
+	} else if (is_compress_name(str, type_size, "zstd")) {
 #if COMPRESSION_ZSTD
 		*type = BTRFS_COMPRESS_ZSTD;
 		max_level = ZSTD_BTRFS_MAX_LEVEL;
@@ -1205,6 +1211,7 @@ static int parse_compression(const char *str, enum btrfs_compression_type *type,
 		return 1;
 #endif
 	} else {
+		error("unknown compression type: \"%.*s\"", (int)type_size, str);
 		return 1;
 	}
 
