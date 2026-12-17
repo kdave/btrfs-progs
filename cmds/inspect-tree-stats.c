@@ -66,6 +66,8 @@ struct root_stats {
 	int total_levels;
 };
 
+static bool skipped_blocks;
+
 static int add_seek(struct rb_root *root, u64 dist)
 {
 	struct rb_node **p = &root->rb_node;
@@ -162,6 +164,7 @@ static int walk_nodes(struct btrfs_root *root, struct btrfs_path *path,
 			if (!extent_buffer_uptodate(tmp)) {
 				error("failed to read block %llu",
 					btrfs_node_blockptr(b, i));
+				skipped_blocks = true;
 				continue;
 			}
 			path->nodes[level - 1] = tmp;
@@ -529,6 +532,8 @@ static int cmd_inspect_tree_stats(const struct cmd_struct *cmd,
 		goto out;
 out:
 	close_ctree(root);
+	if (!ret && skipped_blocks)
+		ret = 1;
 	return ret;
 }
 DEFINE_SIMPLE_COMMAND(inspect_tree_stats, "tree-stats");
