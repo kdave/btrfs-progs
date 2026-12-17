@@ -103,7 +103,10 @@ static int print_mapping_info(struct btrfs_fs_info *fs_info, u64 logical,
 	return ret;
 }
 
-/* Same requisition as print_mapping_info function */
+/*
+ * Return 0 if everything is fine.
+ * Return <0 for error.
+ */
 static int write_extent_content(struct btrfs_fs_info *fs_info, int out_fd,
 				u64 logical, u64 length, int mirror)
 {
@@ -125,7 +128,9 @@ static int write_extent_content(struct btrfs_fs_info *fs_info, int out_fd,
 		}
 		ret = write(out_fd, buffer, cur_len);
 		if (ret < 0 || ret != cur_len) {
-			if (ret > 0)
+			if (ret < 0)
+				ret = -errno;
+			else
 				ret = -EINTR;
 			errno = -ret;
 			error("output file write failed: %m");
@@ -133,7 +138,7 @@ static int write_extent_content(struct btrfs_fs_info *fs_info, int out_fd,
 		}
 		cur_offset += cur_len;
 	}
-	return ret;
+	return 0;
 }
 
 static const char * const map_logical_usage[] = {
