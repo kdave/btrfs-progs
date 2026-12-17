@@ -26,6 +26,8 @@ OPTIONS
 -b|--bytes <bytes>
         Number of bytes to read.
 
+Both **logical** and **bytes** must be aligned to the sectorsize of the target fs.
+
 EXIT STATUS
 -----------
 

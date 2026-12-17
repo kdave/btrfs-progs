@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <string.h>
 #include "kernel-lib/sizes.h"
+#include "kernel-lib/overflow.h"
 #include "kernel-shared/accessors.h"
 #include "kernel-shared/uapi/btrfs_tree.h"
 #include "kernel-shared/ctree.h"
@@ -160,6 +161,7 @@ int main(int argc, char **argv)
 	u64 logical = 0;
 	u64 bytes = 0;
 	u64 cur_logical = 0;
+	u64 end;
 	int out_fd = -1;
 	int ret = 0;
 
@@ -239,7 +241,20 @@ int main(int argc, char **argv)
 		bytes = root->fs_info->sectorsize;
 
 	cur_logical = logical;
-	while (cur_logical < logical + bytes) {
+	if (check_add_overflow(logical, bytes, &end)) {
+		error("logical %llu and length %llu overflow",
+		      logical, bytes);
+		ret = -EINVAL;
+		goto out_close_fd;
+	}
+	if (!IS_ALIGNED(logical, root->fs_info->sectorsize) ||
+	    !IS_ALIGNED(bytes, root->fs_info->sectorsize)) {
+		error("logical %llu and length %llu are not aligned to %u",
+		      logical, bytes, root->fs_info->sectorsize);
+		ret = -EINVAL;
+		goto out_close_fd;
+	}
+	while (cur_logical < end) {
 		struct btrfs_mapping_tree *map_tree = &root->fs_info->mapping_tree;
 		struct cache_extent *ce;
 		u64 cur_len;
@@ -250,7 +265,7 @@ int main(int argc, char **argv)
 			ret = -EINVAL;
 			break;
 		}
-		cur_len = min(ce->start + ce->size, logical + bytes) - cur_logical;
+		cur_len = min(ce->start + ce->size, end) - cur_logical;
 
 		ret = print_mapping_info(root->fs_info, cur_logical, cur_len);
 		if (ret < 0)
@@ -265,6 +280,7 @@ int main(int argc, char **argv)
 		cur_logical += cur_len;
 	}
 
+out_close_fd:
 	if (output_file && out_fd != 1)
 		close(out_fd);
 close:
