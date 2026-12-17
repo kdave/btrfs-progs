@@ -236,7 +236,7 @@ int main(int argc, char **argv)
 	}
 
 	if (bytes == 0)
-		bytes = root->fs_info->nodesize;
+		bytes = root->fs_info->sectorsize;
 
 	cur_logical = logical;
 	while (cur_logical < logical + bytes) {
