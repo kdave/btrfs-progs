@@ -230,8 +230,12 @@ int main(int argc, char **argv)
 			info_file = stderr;
 		} else {
 			out_fd = open(output_file, O_RDWR | O_CREAT, 0600);
-			if (out_fd < 0)
+			if (out_fd < 0) {
+				ret = -errno;
+				error("failed to open output file at %s",
+				      output_file);
 				goto close;
+			}
 			ret = ftruncate(out_fd, 0);
 			if (ret) {
 				ret = 1;
