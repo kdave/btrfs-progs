@@ -9620,11 +9620,26 @@ static int reset_block_groups(void)
 				 GFP_NOFS);
 		path.slots[0]++;
 	}
+
+	/*
+	 * The pinned ranges survive the block group reset. Charge them to
+	 * the new groups and space infos before the first commit unpins
+	 * them. Count the ranges, not references to shared tree blocks.
+	 */
+	gfs_info->total_pinned = 0;
 	start = 0;
 	while (1) {
+		u64 pos;
+
 		cache = btrfs_lookup_first_block_group(gfs_info, start);
 		if (!cache)
 			break;
+		pos = cache->start;
+		cache->pinned = count_range_bits(&gfs_info->pinned_extents, &pos,
+						 cache->start + cache->length - 1,
+						 cache->length, EXTENT_DIRTY, 0, NULL);
+		cache->space_info->bytes_pinned += cache->pinned;
+		gfs_info->total_pinned += cache->pinned;
 		cache->cached = 1;
 		start = cache->start + cache->length;
 	}
