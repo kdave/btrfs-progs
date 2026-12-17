@@ -46,71 +46,6 @@
  * */
 static FILE *info_file;
 
-static int map_one_extent(struct btrfs_fs_info *fs_info,
-			  u64 *logical_ret, u64 *len_ret, int search_forward)
-{
-	struct btrfs_root *extent_root;
-	struct btrfs_path *path;
-	struct btrfs_key key;
-	u64 logical;
-	u64 len = 0;
-	int ret = 0;
-
-	BUG_ON(!logical_ret);
-	logical = *logical_ret;
-
-	path = btrfs_alloc_path();
-	if (!path)
-		return -ENOMEM;
-
-	key.objectid = logical;
-	key.type = 0;
-	key.offset = 0;
-
-	extent_root = btrfs_extent_root(fs_info, logical);
-	ret = btrfs_search_slot(NULL, extent_root, &key, path, 0, 0);
-	if (ret < 0)
-		goto out;
-	BUG_ON(ret == 0);
-	ret = 0;
-
-	if (path->slots[0] >= btrfs_header_nritems(path->nodes[0])) {
-		ret = btrfs_next_leaf(extent_root, path);
-		if (ret)
-			goto out;
-	}
-again:
-	btrfs_item_key_to_cpu(path->nodes[0], &key, path->slots[0]);
-	if ((search_forward && key.objectid < logical) ||
-	    (!search_forward && key.objectid > logical) ||
-	    (key.type != BTRFS_EXTENT_ITEM_KEY &&
-	     key.type != BTRFS_METADATA_ITEM_KEY)) {
-		if (!search_forward)
-			ret = btrfs_previous_extent_item(extent_root,
-							 path, 0);
-		else
-			ret = btrfs_next_extent_item(extent_root,
-						     path, 0);
-		if (ret)
-			goto out;
-		goto again;
-	}
-	logical = key.objectid;
-	if (key.type == BTRFS_METADATA_ITEM_KEY)
-		len = fs_info->nodesize;
-	else
-		len = key.offset;
-
-out:
-	btrfs_free_path(path);
-	if (!ret) {
-		*logical_ret = logical;
-		if (len_ret)
-			*len_ret = len;
-	}
-	return ret;
-}
-
 static int __print_mapping_info(struct btrfs_fs_info *fs_info, u64 logical,
 				u64 len, int mirror_num)
 {
@@ -149,14 +84,7 @@ static int __print_mapping_info(struct btrfs_fs_info *fs_info, u64 logical,
 }
 
 /*
- * Logical and len is the exact value of a extent.
- * And offset is the offset inside the extent. It's only used for case
- * where user only want to print part of the extent.
- *
- * Caller *MUST* ensure the range [logical,logical+len) are in one extent.
- * Or we can encounter the following case, causing a -ENOENT error:
- * |<-----given parameter------>|
- *		|<------ Extent A ----->|
+ * Caller *MUST* ensure the range [logical,logical+len) is in one chunk.
  */
 static int print_mapping_info(struct btrfs_fs_info *fs_info, u64 logical,
 			      u64 len)
@@ -232,9 +160,7 @@ int main(int argc, char **argv)
 	u64 logical = 0;
 	u64 bytes = 0;
 	u64 cur_logical = 0;
-	u64 cur_len = 0;
 	int out_fd = -1;
-	int found = 0;
 	int ret = 0;
 
 	while(1) {
@@ -311,75 +237,34 @@ int main(int argc, char **argv)
 
 	if (bytes == 0)
 		bytes = root->fs_info->nodesize;
+
 	cur_logical = logical;
-	cur_len = bytes;
+	while (cur_logical < logical + bytes) {
+		struct btrfs_mapping_tree *map_tree = &root->fs_info->mapping_tree;
+		struct cache_extent *ce;
+		u64 cur_len;
 
-	/* First find the nearest extent */
-	ret = map_one_extent(root->fs_info, &cur_logical, &cur_len, 0);
-	if (ret < 0) {
-		errno = -ret;
-		error("failed to find extent at [%llu,%llu): %m",
-			cur_logical, cur_logical + cur_len);
-		goto out_close_fd;
-	}
-	/*
-	 * Normally, search backward should be OK, but for special case like
-	 * given logical is quite small where no extents are before it,
-	 * we need to search forward.
-	 */
-	if (ret > 0) {
-		ret = map_one_extent(root->fs_info, &cur_logical, &cur_len, 1);
-		if (ret < 0) {
-			errno = -ret;
-			error("Failed to find extent at [%llu,%llu): %m",
-				cur_logical, cur_logical + cur_len);
-			goto out_close_fd;
-		}
-		if (ret > 0) {
-			error("failed to find any extent at [%llu,%llu)",
-				cur_logical, cur_logical + cur_len);
-			goto out_close_fd;
-		}
-	}
-
-	while (cur_logical + cur_len >= logical && cur_logical < logical +
-	       bytes) {
-		u64 real_logical;
-		u64 real_len;
-
-		found = 1;
-		ret = map_one_extent(root->fs_info, &cur_logical, &cur_len, 1);
-		if (ret < 0)
-			goto out_close_fd;
-		if (ret > 0)
+		ce = search_cache_extent(&map_tree->cache_tree, cur_logical);
+		if (!ce || cur_logical < ce->start) {
+			error("no chunk found for logical %llu", cur_logical);
+			ret = -EINVAL;
 			break;
-		/* check again if there is overlap. */
-		if (cur_logical + cur_len < logical ||
-		    cur_logical >= logical + bytes)
-			break;
+		}
+		cur_len = min(ce->start + ce->size, logical + bytes) - cur_logical;
 
-		real_logical = max(logical, cur_logical);
-		real_len = min(logical + bytes, cur_logical + cur_len) -
-			   real_logical;
-
-		ret = print_mapping_info(root->fs_info, real_logical, real_len);
+		ret = print_mapping_info(root->fs_info, cur_logical, cur_len);
 		if (ret < 0)
-			goto out_close_fd;
+			break;
 		if (output_file && out_fd != -1) {
 			ret = write_extent_content(root->fs_info, out_fd,
-					real_logical, real_len, copy);
+						   cur_logical, cur_len, copy);
 			if (ret < 0)
-				goto out_close_fd;
+				break;
 		}
 
 		cur_logical += cur_len;
 	}
 
-	if (!found) {
-		error("no extent found at range [%llu,%llu)",
-			logical, logical + bytes);
-	}
-out_close_fd:
 	if (output_file && out_fd != 1)
 		close(out_fd);
 close:
