@@ -746,7 +746,8 @@ static int repair_tree_block_ref(struct btrfs_root *root,
 	ret = btrfs_inc_extent_ref(trans, bytenr, node_size, parent,
 				   root->objectid, level, 0);
 
-	nrefs->refs[level]++;
+	if (!ret)
+		nrefs->refs[level]++;
 out:
 	if (trans)
 		btrfs_commit_transaction(trans, extent_root);
