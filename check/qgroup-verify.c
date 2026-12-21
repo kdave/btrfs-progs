@@ -502,6 +502,31 @@ out:
 	return ret;
 }
 
+/*
+ * Return true if the extents whose first refs are @a and @b have refs with
+ * the same parents and roots, and so resolve to the same roots.
+ */
+static bool same_refs(struct ref *a, struct ref *b)
+{
+	const u64 a_bytenr = a->bytenr;
+	const u64 b_bytenr = b->bytenr;
+
+	while (a->parent == b->parent && a->root == b->root) {
+		struct rb_node *next_a = rb_next(&a->bytenr_node);
+		struct rb_node *next_b = rb_next(&b->bytenr_node);
+
+		a = next_a ? rb_entry(next_a, struct ref, bytenr_node) : NULL;
+		b = next_b ? rb_entry(next_b, struct ref, bytenr_node) : NULL;
+		if (a && a->bytenr != a_bytenr)
+			a = NULL;
+		if (b && b->bytenr != b_bytenr)
+			b = NULL;
+		if (!a || !b)
+			return !a && !b;
+	}
+	return false;
+}
+
 static void print_subvol_info(u64 subvolid, u64 bytenr, u64 num_bytes,
 			      struct ulist *roots);
 /*
@@ -519,24 +544,53 @@ static void print_subvol_info(u64 subvolid, u64 bytenr, u64 num_bytes,
 static int account_all_refs(int do_qgroups, u64 search_subvol)
 {
 	struct ref *ref;
+	struct ref *prev = NULL;
 	struct rb_node *node;
 	u64 bytenr, num_bytes;
+	u64 prev_bytenr = 0;
+	u64 prev_bytes = 0;
 	struct ulist *roots = ulist_alloc(0);
 	int ret;
 
 	node = rb_first(&by_bytenr);
 	while (node) {
-		ulist_reinit(roots);
-
 		ref = rb_entry(node, struct ref, bytenr_node);
+		bytenr = ref->bytenr;
+		num_bytes = ref->num_bytes;
+
+		/*
+		 * An extent with the same refs as the previous one has the
+		 * same roots.  Accounting only adds the bytes to the qgroups
+		 * of those roots, so add them to the previous extent and
+		 * account both at once.  Resolving and accounting the roots
+		 * takes time linear in their number, which adds up with many
+		 * snapshots, while neighbouring extents are often in the same
+		 * leaf and have the same refs.
+		 */
+		if (do_qgroups && !search_subvol && prev && same_refs(prev, ref)) {
+			prev_bytes += num_bytes;
+			do {
+				BUG_ON(ref->num_bytes != num_bytes);
+				node = rb_next(node);
+				if (node)
+					ref = rb_entry(node, struct ref, bytenr_node);
+			} while (node && ref->bytenr == bytenr);
+			continue;
+		}
+		if (do_qgroups && prev &&
+		    account_one_extent(roots, prev_bytenr, prev_bytes))
+			goto enomem;
+
+		ulist_reinit(roots);
+		prev = ref;
+		prev_bytenr = bytenr;
+		prev_bytes = num_bytes;
 		/*
 		 * Walk forward through the list of refs for this
 		 * bytenr, adding roots to our ulist. If it's a full
 		 * ref, then we have the easy case. Otherwise we need
 		 * to search for roots.
 		 */
-		bytenr = ref->bytenr;
-		num_bytes = ref->num_bytes;
 		do {
 			BUG_ON(ref->bytenr != bytenr);
 			BUG_ON(ref->num_bytes != num_bytes);
@@ -564,13 +618,11 @@ static int account_all_refs(int do_qgroups, u64 search_subvol)
 		if (search_subvol)
 			print_subvol_info(search_subvol, bytenr, num_bytes,
 					  roots);
-
-		if (!do_qgroups)
-			continue;
-
-		if (account_one_extent(roots, bytenr, num_bytes))
-			goto enomem;
 	}
+
+	if (do_qgroups && prev &&
+	    account_one_extent(roots, prev_bytenr, prev_bytes))
+		goto enomem;
 
 	ulist_free(roots);
 	return 0;
