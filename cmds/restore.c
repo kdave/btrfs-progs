@@ -400,9 +400,15 @@ static int copy_one_extent(struct btrfs_root *root, int fd,
 		return -EUCLEAN;
 	}
 
+	/*
+	 * For uncompressed extents only read the range referenced by this file
+	 * extent. The rest of the disk extent may be referenced by other file
+	 * extents, re-reading it for each of them is quadratic when a disk
+	 * extent is split into many small file extents.
+	 */
 	if (compress == BTRFS_COMPRESS_NONE && offset < disk_size) {
 		bytenr += offset;
-		size_left -= offset;
+		size_left = num_bytes;
 	}
 
 	inbuf = malloc(size_left);
