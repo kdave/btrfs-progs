@@ -91,8 +91,9 @@ static int btrfs_read_root_item_raw(int mnt_fd, u64 root_id, size_t buf_len,
 	while (1) {
 		ret = btrfs_tree_search_ioctl(mnt_fd, &args);
 		if (ret < 0) {
+			ret = -errno;
 			error("can't perform the search: %m");
-			return 0;
+			return ret;
 		}
 		/* the ioctl returns the number of item it found in nr_items */
 		if (sk->nr_items == 0)
