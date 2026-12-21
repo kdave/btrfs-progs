@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uuid/uuid.h>
 #include "kernel-lib/sizes.h"
 #include "kernel-shared/uapi/btrfs.h"
 #include "common/utils.h"
@@ -44,12 +45,24 @@
 #define BTRFS_SEND_BUF_SIZE_V2	(SZ_16K + BTRFS_MAX_COMPRESSED)
 
 
+/*
+ * Parent and ctransid of a clone source, kept after the first successful
+ * lookup. Clone sources are read-only so the values don't change while sending.
+ */
+struct clone_source_info {
+	bool looked_up;
+	/* Root id of the parent subvolume, 0 if there's none or not looked up */
+	u64 parent_root_id;
+	u64 ctransid;
+};
+
 struct btrfs_send {
 	int send_fd;
 	int dump_fd;
 	int mnt_fd;
 
 	u64 *clone_sources;
+	struct clone_source_info *clone_sources_info;
 	u64 clone_sources_count;
 
 	char *root_path;
@@ -91,12 +104,46 @@ static struct subvol_info *get_parent(struct btrfs_send *sctx, u64 root_id)
 	return si;
 }
 
+static void lookup_clone_source(struct btrfs_send *sctx, u64 index)
+{
+	struct clone_source_info *info = &sctx->clone_sources_info[index];
+	struct subvol_info *si;
+	struct subvol_info *parent;
+
+	if (info->looked_up)
+		return;
+
+	si = subvol_uuid_search(sctx->mnt_fd, sctx->clone_sources[index], NULL,
+				0, NULL, subvol_search_by_root_id);
+	if (IS_ERR_OR_NULL(si))
+		return;
+
+	/* Not a snapshot, there's no parent to match */
+	if (uuid_is_null(si->parent_uuid)) {
+		info->looked_up = true;
+		goto out;
+	}
+
+	parent = subvol_uuid_search(sctx->mnt_fd, 0, si->parent_uuid, 0, NULL,
+				    subvol_search_by_uuid);
+	if (IS_ERR_OR_NULL(parent))
+		goto out;
+
+	info->parent_root_id = parent->root_id;
+	info->ctransid = si->ctransid;
+	info->looked_up = true;
+	free(parent->path);
+	free(parent);
+out:
+	free(si->path);
+	free(si);
+}
+
 static int find_good_parent(struct btrfs_send *sctx, u64 root_id, u64 *found)
 {
 	int ret;
 	struct subvol_info *parent = NULL;
-	struct subvol_info *parent2 = NULL;
-	struct subvol_info *best_parent = NULL;
+	u64 best_parent = 0;
 	u64 best_diff = (u64)-1;
 	int i;
 
@@ -112,53 +159,30 @@ static int find_good_parent(struct btrfs_send *sctx, u64 root_id, u64 *found)
 
 	for (i = 0; i < sctx->clone_sources_count; i++) {
 		if (sctx->clone_sources[i] == parent->root_id) {
-			best_parent = parent;
-			parent = NULL;
+			best_parent = parent->root_id;
 			goto out_found;
 		}
 	}
 
+	/*
+	 * Pick the clone source with the same parent and the closest ctransid.
+	 * The lookups are cached, sending many subvolumes with many clone
+	 * sources would be quadratic in tree search ioctls otherwise.
+	 */
 	for (i = 0; i < sctx->clone_sources_count; i++) {
+		struct clone_source_info *info = &sctx->clone_sources_info[i];
 		s64 tmp;
 
-		parent2 = get_parent(sctx, sctx->clone_sources[i]);
-		if (IS_ERR_OR_NULL(parent2))
+		lookup_clone_source(sctx, i);
+		if (info->parent_root_id != parent->root_id)
 			continue;
-		if (parent2->root_id != parent->root_id) {
-			free(parent2->path);
-			free(parent2);
-			parent2 = NULL;
-			continue;
-		}
 
-		free(parent2->path);
-		free(parent2);
-		parent2 = subvol_uuid_search(sctx->mnt_fd,
-				sctx->clone_sources[i], NULL, 0, NULL,
-				subvol_search_by_root_id);
-		if (IS_ERR_OR_NULL(parent2)) {
-			if (!parent2)
-				ret = -ENOENT;
-			else
-				ret = PTR_ERR(parent2);
-			parent2 = NULL;
-			goto out;
-		}
-		tmp = parent2->ctransid - parent->ctransid;
+		tmp = info->ctransid - parent->ctransid;
 		if (tmp < 0)
 			tmp = -tmp;
 		if (tmp < best_diff) {
-			if (best_parent) {
-				free(best_parent->path);
-				free(best_parent);
-			}
-			best_parent = parent2;
-			parent2 = NULL;
+			best_parent = sctx->clone_sources[i];
 			best_diff = tmp;
-		} else {
-			free(parent2->path);
-			free(parent2);
-			parent2 = NULL;
 		}
 	}
 
@@ -168,7 +192,7 @@ static int find_good_parent(struct btrfs_send *sctx, u64 root_id, u64 *found)
 	}
 
 out_found:
-	*found = best_parent->root_id;
+	*found = best_parent;
 	ret = 0;
 
 out:
@@ -176,16 +200,13 @@ out:
 		free(parent->path);
 		free(parent);
 	}
-	if (best_parent) {
-		free(best_parent->path);
-		free(best_parent);
-	}
 	return ret;
 }
 
 static int add_clone_source(struct btrfs_send *sctx, u64 root_id)
 {
 	u64 *tmp;
+	struct clone_source_info *info;
 
 	tmp = reallocarray(sctx->clone_sources, sctx->clone_sources_count + 1,
 			   sizeof(*sctx->clone_sources));
@@ -194,6 +215,14 @@ static int add_clone_source(struct btrfs_send *sctx, u64 root_id)
 		return -ENOMEM;
 	}
 	sctx->clone_sources = tmp;
+
+	info = reallocarray(sctx->clone_sources_info,
+			    sctx->clone_sources_count + 1, sizeof(*info));
+	if (!info)
+		return -ENOMEM;
+	sctx->clone_sources_info = info;
+	memset(&info[sctx->clone_sources_count], 0, sizeof(*info));
+
 	sctx->clone_sources[sctx->clone_sources_count++] = root_id;
 
 	return 0;
@@ -836,6 +865,7 @@ out:
 	free(subvol);
 	free(snapshot_parent);
 	free(send.clone_sources);
+	free(send.clone_sources_info);
 	free_send_info(&send);
 	return !!ret;
 }
