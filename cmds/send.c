@@ -189,10 +189,8 @@ static int add_clone_source(struct btrfs_send *sctx, u64 root_id)
 
 	tmp = reallocarray(sctx->clone_sources, sctx->clone_sources_count + 1,
 			   sizeof(*sctx->clone_sources));
-	if (!tmp) {
-		free(sctx->clone_sources);
+	if (!tmp)
 		return -ENOMEM;
-	}
 	sctx->clone_sources = tmp;
 	sctx->clone_sources[sctx->clone_sources_count++] = root_id;
 
