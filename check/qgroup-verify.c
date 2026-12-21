@@ -701,8 +701,19 @@ static int add_refs_for_leaf_items(struct extent_buffer *eb, u64 ref_parent)
 	return 0;
 }
 
+/*
+ * Add an implied ref from each child of @bytenr to @bytenr itself, then do
+ * the same below each child.  The roots of anything in the subtree are
+ * found later by following these refs up, one parent at a time.
+ *
+ * Blocks already in @walked have had their children done, and those refs
+ * don't depend on which parent we came from.  This matters for snapshots:
+ * all of them share the subtree below their root node, which is walked
+ * only once instead of once per snapshot.
+ */
 static int travel_tree(struct btrfs_fs_info *info, struct btrfs_root *root,
-		       u64 bytenr, u64 num_bytes, u64 ref_parent)
+		       struct ulist *walked, u64 bytenr, u64 num_bytes,
+		       u64 ref_parent)
 {
 	int ret, nr, i;
 	struct extent_buffer *eb;
@@ -726,9 +737,14 @@ static int travel_tree(struct btrfs_fs_info *info, struct btrfs_root *root,
 			return ENOMEM;
 	}
 
-	if (btrfs_is_leaf(eb)) {
-		ret = add_refs_for_leaf_items(eb, ref_parent);
+	ret = ulist_add(walked, bytenr, 0, 0);
+	if (ret <= 0)
 		goto out;
+	ret = 0;
+
+	if (btrfs_is_leaf(eb)) {
+		ret = add_refs_for_leaf_items(eb, bytenr);
+		goto done;
 	}
 
 	/*
@@ -744,17 +760,24 @@ static int travel_tree(struct btrfs_fs_info *info, struct btrfs_root *root,
 		new_bytenr = btrfs_node_blockptr(eb, i);
 		new_num_bytes = info->nodesize;
 
-		ret = travel_tree(info, root, new_bytenr, new_num_bytes,
-				  ref_parent);
+		ret = travel_tree(info, root, walked, new_bytenr, new_num_bytes,
+				  bytenr);
 	}
 
+done:
+	/*
+	 * A failure isn't remembered like the refs are, so walk the block
+	 * again when it's reached from another parent and fail there too.
+	 */
+	if (ret)
+		ulist_del(walked, bytenr, 0);
 out:
 	free_extent_buffer(eb);
 	return ret;
 }
 
-static int add_refs_for_implied(struct btrfs_fs_info *info, u64 bytenr,
-				struct tree_block *block)
+static int add_refs_for_implied(struct btrfs_fs_info *info, struct ulist *walked,
+				u64 bytenr, struct tree_block *block)
 {
 	int ret;
 	u64 root_id = resolve_one_root(bytenr);
@@ -780,7 +803,7 @@ static int add_refs_for_implied(struct btrfs_fs_info *info, u64 bytenr,
 	if (!root || IS_ERR(root))
 		return ENOENT;
 
-	ret = travel_tree(info, root, bytenr, block->num_bytes, bytenr);
+	ret = travel_tree(info, root, walked, bytenr, block->num_bytes, bytenr);
 	if (ret)
 		return ret;
 
@@ -795,15 +818,20 @@ static int map_implied_refs(struct btrfs_fs_info *info)
 	int ret = 0;
 	struct ulist_iterator uiter;
 	struct ulist_node *unode;
+	struct ulist *walked = ulist_alloc(0);
+
+	if (!walked)
+		return -ENOMEM;
 
 	ULIST_ITER_INIT(&uiter);
 	while ((unode = ulist_next(tree_blocks, &uiter))) {
-		ret = add_refs_for_implied(info, unode_bytenr(unode),
+		ret = add_refs_for_implied(info, walked, unode_bytenr(unode),
 					   unode_tree_block(unode));
 		if (ret)
 			goto out;
 	}
 out:
+	ulist_free(walked);
 	return ret;
 }
 
