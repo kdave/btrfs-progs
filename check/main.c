@@ -542,7 +542,7 @@ static struct inode_record *clone_inode_rec(struct inode_record *orig_rec)
 			ret = -ENOMEM;
 			goto cleanup;
 		}
-		memcpy(&new_record, hash_record, size);
+		memcpy(new_record, hash_record, size);
 		list_add_tail(&new_record->list, &rec->mismatch_dir_hash);
 	}
 	list_for_each_entry(src, &orig_rec->unaligned_extent_recs, list) {
