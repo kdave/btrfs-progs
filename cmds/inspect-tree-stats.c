@@ -64,6 +64,7 @@ struct root_stats {
 	u64 node_counts[BTRFS_MAX_LEVEL];
 	struct rb_root seek_root;
 	int total_levels;
+	bool skipped_blocks;
 };
 
 static int add_seek(struct rb_root *root, u64 dist)
@@ -162,6 +163,7 @@ static int walk_nodes(struct btrfs_root *root, struct btrfs_path *path,
 			if (!extent_buffer_uptodate(tmp)) {
 				error("failed to read block %llu",
 					btrfs_node_blockptr(b, i));
+				stat->skipped_blocks = true;
 				continue;
 			}
 			path->nodes[level - 1] = tmp;
@@ -314,7 +316,8 @@ static void timeval_subtract(struct timeval *result, struct timeval *x,
 }
 
 static int calc_root_size(struct btrfs_root *tree_root, struct btrfs_key *key,
-			  int find_inline, unsigned int unit_mode)
+			  int find_inline, unsigned int unit_mode,
+			  bool *skipped_blocks)
 {
 	struct btrfs_root *root;
 	struct btrfs_path path = { 0 };
@@ -419,6 +422,8 @@ out_print:
 		pr_default("\n");
 	}
 out:
+	if (stat.skipped_blocks)
+		*skipped_blocks = true;
 	while ((n = rb_first(&stat.seek_root)) != NULL) {
 		struct seek *seek = rb_entry(n, struct seek, n);
 		rb_erase(n, &stat.seek_root);
@@ -453,6 +458,7 @@ static int cmd_inspect_tree_stats(const struct cmd_struct *cmd,
 	int opt;
 	int ret = 0;
 	u64 tree_id = 0;
+	bool skipped_blocks = false;
 
 	unit_mode = get_unit_mode_from_arg(&argc, argv, 0);
 
@@ -499,36 +505,38 @@ static int cmd_inspect_tree_stats(const struct cmd_struct *cmd,
 		pr_default("Calculating size of tree (%llu)\n", tree_id);
 		key.objectid = tree_id;
 		key.offset = (u64)-1;
-		ret = calc_root_size(root, &key, 1, unit_mode);
+		ret = calc_root_size(root, &key, 1, unit_mode, &skipped_blocks);
 		goto out;
 	}
 
 	pr_default("Calculating size of root tree\n");
 	key.objectid = BTRFS_ROOT_TREE_OBJECTID;
-	ret = calc_root_size(root, &key, 0, unit_mode);
+	ret = calc_root_size(root, &key, 0, unit_mode, &skipped_blocks);
 	if (ret)
 		goto out;
 
 	pr_default("Calculating size of extent tree\n");
 	key.objectid = BTRFS_EXTENT_TREE_OBJECTID;
-	ret = calc_root_size(root, &key, 0, unit_mode);
+	ret = calc_root_size(root, &key, 0, unit_mode, &skipped_blocks);
 	if (ret)
 		goto out;
 
 	pr_default("Calculating size of csum tree\n");
 	key.objectid = BTRFS_CSUM_TREE_OBJECTID;
-	ret = calc_root_size(root, &key, 0, unit_mode);
+	ret = calc_root_size(root, &key, 0, unit_mode, &skipped_blocks);
 	if (ret)
 		goto out;
 
 	key.objectid = BTRFS_FS_TREE_OBJECTID;
 	key.offset = (u64)-1;
 	pr_default("Calculating size of fs tree\n");
-	ret = calc_root_size(root, &key, 1, unit_mode);
+	ret = calc_root_size(root, &key, 1, unit_mode, &skipped_blocks);
 	if (ret)
 		goto out;
 out:
 	close_ctree(root);
+	if (!ret && skipped_blocks)
+		ret = 1;
 	return ret;
 }
 DEFINE_SIMPLE_COMMAND(inspect_tree_stats, "tree-stats");
