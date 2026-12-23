@@ -435,9 +435,12 @@ int BOX_MAIN(btrfstune)(int argc, char *argv[])
 	 * operations also change the fsid/metadata_uuid, which are key
 	 * parameters for assembling the devices and need to be consistent on
 	 * all the partner devices.
+	 *
+	 * Changing the seeding flag is also rejected if there is a missing
+	 * device.
 	 */
-	if ((change_metadata_uuid || random_fsid || new_fsid_str) &&
-	     fs_info->fs_devices->missing_devices > 0) {
+	if ((change_metadata_uuid || random_fsid || new_fsid_str ||
+	     seeding_flag) && fs_info->fs_devices->missing_devices > 0) {
 		error("missing %lld device(s), failing the command",
 		       fs_info->fs_devices->missing_devices);
 		ret = 1;
