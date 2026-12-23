@@ -27,6 +27,8 @@
 #include "crypto/crc32c.h"
 #include "kernel-shared/disk-io.h"
 #include "common/messages.h"
+#include "common/cpu-utils.h"
+#include "crypto/hash.h"
 
 #define BLOCKSIZE (4096)
 static char buf[BLOCKSIZE];
@@ -350,6 +352,8 @@ int main(int argc, char **argv)
 	int specidx;
 	int changed;
 
+	cpu_detect_flags();
+	hash_init_accel();
 	memset(spec, 0, sizeof(spec));
 	if (argc <= 2) {
 		printf("Usage: %s [options] image [fieldspec...]\n", argv[0]);

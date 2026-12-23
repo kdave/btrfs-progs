@@ -24,6 +24,8 @@
 #include "kernel-shared/disk-io.h"
 #include "kernel-shared/print-tree.h"
 #include "kernel-shared/transaction.h"
+#include "common/cpu-utils.h"
+#include "crypto/hash.h"
 
 /* for testing only */
 static int next_key(int i, int max_key) {
@@ -45,6 +47,8 @@ int main(int argc, char **argv) {
 	struct btrfs_root *root;
 	struct btrfs_trans_handle *trans;
 
+	cpu_detect_flags();
+	hash_init_accel();
 	if (argc < 2) {
 		printf("ERROR: btree-test image\n");
 		return 1;
