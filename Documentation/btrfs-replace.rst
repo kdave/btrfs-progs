@@ -37,6 +37,15 @@ start [options] <srcdev>|<devid> <targetdev> <path>
                 larger target device; this can be achieved with
                 ``btrfs filesystem resize <devid>:max /path``
 
+        .. note::
+                Once the replace completes, the superblock magic strings on
+                *srcdev* are wiped (when the source device is still available
+                and writable) so that it is no longer recognized as part of
+                the filesystem. As a result, the filesystem on *srcdev* is no
+                longer directly mountable afterward; do not rely on
+                :command:`btrfs replace` to keep a usable copy on the source
+                device.
+
 	.. note::
 		Device replace can be interrupted by various events after v6.19 kernel,
 		including but not limited to power management suspend/hibernate,
