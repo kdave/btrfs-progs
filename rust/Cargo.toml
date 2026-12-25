@@ -1,0 +1,17 @@
+[package]
+name = "btrfs-rs"
+description = "Experimental Rust implementation of btrfs-progs"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+zerocopy = { version = "0.8", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+sha2 = "0.10"
+blake2 = "0.10"
+chrono = "0.4"
+libblkid-rs = "0.4.2"
