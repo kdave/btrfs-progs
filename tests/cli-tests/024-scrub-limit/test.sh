@@ -47,6 +47,15 @@ run_check "$TOP/btrfs" scrub limit "$TEST_MNT"
 run_check $SUDO_HELPER "$TOP/btrfs" scrub limit -a -l 30m "$TEST_MNT"
 run_check "$TOP/btrfs" scrub limit "$TEST_MNT"
 
+# Limits must not change if there's nothing to resume
+before=$(run_check_stdout "$TOP/btrfs" scrub limit "$TEST_MNT" | grep "/dev/")
+run_mustfail "resumed a scrub that was never started" \
+	$SUDO_HELPER "$TOP/btrfs" scrub resume -B --limit 20m "$TEST_MNT"
+after=$(run_check_stdout "$TOP/btrfs" scrub limit "$TEST_MNT" | grep "/dev/")
+if [ "$before" != "$after" ]; then
+	_fail "scrub limits changed by resume with nothing to resume"
+fi
+
 run_check_umount_test_dev
 
 cleanup_loopdevs
