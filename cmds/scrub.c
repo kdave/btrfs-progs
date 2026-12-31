@@ -1238,6 +1238,23 @@ static u64 write_scrub_device_limit(int fd, u64 devid, u64 limit)
 	return ret;
 }
 
+/* Revert to the older scrub limits. */
+static void restore_scrub_limits(int fd,
+				 const struct btrfs_ioctl_dev_info_args *di_args,
+				 const struct scrub_progress *sp, int count)
+{
+	for (int i = 0; i < count; i++) {
+		int ret;
+
+		ret = write_scrub_device_limit(fd, di_args[i].devid, sp[i].old_limit);
+		if (ret < 0) {
+			errno = -ret;
+			warning("failed to reset scrub throughput limit on devid %llu: %m",
+				di_args[i].devid);
+		}
+	}
+}
+
 static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 		       bool resume)
 {
@@ -1284,6 +1301,7 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 	u64 devid;
 	bool force = false;
 	bool nothing_to_resume = false;
+	int nr_limited = 0;
 
 	while (1) {
 		int c;
@@ -1425,6 +1443,7 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 			warning("failed to set scrub throughput limit on devid %llu: %m",
 				devid);
 		}
+		nr_limited = i + 1;
 		ret = pthread_mutex_init(&sp[i].progress_mutex, NULL);
 		if (ret) {
 			errno = ret;
@@ -1527,6 +1546,9 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 
 		if (pid) {
 			int stat;
+
+			/* The child runs the scrub and restores the limits. */
+			nr_limited = 0;
 			scrub_handle_sigint_parent();
 			pr_default("scrub %s on %s, fsid %s (pid=%d)\n",
 				   n_start ? "started" : "resumed",
@@ -1645,15 +1667,8 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 			e_correctable++;
 	}
 
-	/* Revert to the older scrub limits. */
-	for (i = 0; i < fi_args.num_devices; ++i) {
-		ret = write_scrub_device_limit(fdmnt, di_args[i].devid, sp[i].old_limit);
-		if (ret < 0) {
-			errno = -ret;
-			warning("failed to reset scrub throughput limit on devid %llu: %m",
-				di_args[i].devid);
-		}
-	}
+	restore_scrub_limits(fdmnt, di_args, sp, nr_limited);
+	nr_limited = 0;
 
 	if (do_print) {
 		const char *append = "done";
@@ -1720,6 +1735,7 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 	scrub_handle_sigint_child(-1);
 
 out:
+	restore_scrub_limits(fdmnt, di_args, sp, nr_limited);
 	free_history(past_scrubs);
 	free(di_args);
 	free(t_devs);
