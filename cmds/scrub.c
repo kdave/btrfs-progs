@@ -869,6 +869,9 @@ static int scrub_write_file(int fd, const char *fsid,
 		return -EOVERFLOW;
 
 	for (i = 0; i < n; ++i) {
+		/* Never scrubbed, there's nothing to record. */
+		if (data[i].skip && !data[i].resumed)
+			continue;
 		use = scrub_resumed_stats(&data[i], &local);
 		if (scrub_write_buf(fd, fsid, strlen(fsid)) ||
 		    scrub_write_buf(fd, ":", 1) ||
@@ -1555,8 +1558,10 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 
 	for (i = 0; i < fi_args.num_devices; ++i) {
 		if (sp[i].skip) {
-			sp[i].scrub_args.progress = sp[i].resumed->p;
-			sp[i].stats = sp[i].resumed->stats;
+			if (sp[i].resumed) {
+				sp[i].scrub_args.progress = sp[i].resumed->p;
+				sp[i].stats = sp[i].resumed->stats;
+			}
 			sp[i].ret = 0;
 			sp[i].stats.finished = 1;
 			continue;
@@ -1669,6 +1674,14 @@ static int scrub_start(const struct cmd_struct *cmd, int argc, char **argv,
 			/* On a multi-device filesystem, keep the lowest limit only. */
 			if (!limit || (sp[i].limit && sp[i].limit < limit))
 				limit = sp[i].limit;
+
+			if (sp[i].skip && !sp[i].resumed) {
+				if (do_stats_per_dev)
+					print_scrub_dev(&di_args[i], NULL,
+							print_raw, NULL, NULL,
+							sp[i].limit);
+				continue;
+			}
 
 			if (do_stats_per_dev) {
 				print_scrub_dev(&di_args[i],
