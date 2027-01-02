@@ -266,6 +266,8 @@ map-swapfile [options] <file>
 
         Find device-specific physical offset of *file* that can be used for
         hibernation. Also verify that the *file* is suitable as a swapfile.
+        If the physical start of the file is not aligned to the system page
+        size, the file cannot be used for hibernation and the command fails.
         See also command :command:`btrfs filesystem mkswapfile` and the
         :doc:`Swapfile feature<Swapfile>` description.
 

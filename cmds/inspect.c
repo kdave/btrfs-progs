@@ -1603,6 +1603,12 @@ static int cmd_inspect_map_swapfile(const struct cmd_struct *cmd,
 
 	ret = map_physical_start(fd, chunks, num_chunks, &physical_start);
 	if (ret == 0) {
+		if (physical_start % (u64)page_size != 0) {
+			error("physical start %llu is not aligned to page size %ld, file cannot be used for hibernation",
+			      physical_start, page_size);
+			ret = 1;
+			goto out;
+		}
 		if (resume_offset) {
 			printf("%llu\n", physical_start / page_size);
 		} else {
